@@ -98,11 +98,20 @@ NS_ASSUME_NONNULL_BEGIN
 + (double)readLidAngleDegrees;       // Returns < 0 if no lid angle sensor present
 + (double)readAmbientLightLux;       // Returns < 0 if no ambient light sensor present
 
-// --- Apple Silicon & Intel DDC/CI (IOAVService I2C) & Hardware EDID ---
+// --- Apple Silicon & Intel DDC/CI (IOAVService I2C), DisplayPort AUX DPCD, Hardware HDMI-CEC & EDID ---
 + (BOOL)isDDCSupported:(CGDirectDisplayID)displayID;
 + (BOOL)ddcWriteVCP:(uint8_t)vcpCode value:(uint16_t)value forDisplay:(CGDirectDisplayID)displayID;
 + (BOOL)ddcReadVCP:(uint8_t)vcpCode currentValue:(uint16_t *)outCurrent maxValue:(uint16_t *)outMax forDisplay:(CGDirectDisplayID)displayID;
 + (nullable NSData *)readEDIDForDisplay:(CGDirectDisplayID)displayID directI2C:(BOOL)directI2C;
++ (uint16_t)hdmiPhysicalAddressFromEDID:(nullable NSData *)edidData;
++ (nullable NSData *)dpcdReadForDisplay:(CGDirectDisplayID)displayID address:(uint32_t)address length:(uint32_t)length;
++ (BOOL)dpcdWriteForDisplay:(CGDirectDisplayID)displayID address:(uint32_t)address data:(NSData *)data;
++ (NSDictionary<NSString *, id> *)hdmiCECCapabilityReportForDisplay:(CGDirectDisplayID)displayID;
++ (BOOL)sendHDMICECFrame:(NSData *)frame
+     claimLogicalAddress:(BOOL)claimLA
+     manageTunnelControl:(BOOL)manageTunnel
+      clearPendingStatus:(BOOL)clearStatus
+              forDisplay:(CGDirectDisplayID)displayID;
 
 // --- Native CGVirtualDisplay Creation ---
 + (BOOL)isVirtualDisplaySupported;
@@ -127,11 +136,13 @@ NS_ASSUME_NONNULL_BEGIN
 + (uint32_t)acquirePreventDisplaySleepAssertion:(NSString *)reason;
 + (void)releasePowerAssertion:(uint32_t)assertionID;
 
-// --- macOS TCC Permissions & Native SkyLight Appearance ---
+// --- macOS TCC Permissions, Elevated SkyLight HyperSpace & Native Appearance ---
 + (BOOL)isAccessibilityTrusted:(BOOL)promptUser;
++ (BOOL)resetAccessibilityTCCForCurrentBundle;
 + (BOOL)hasScreenRecordingPermission;
 + (BOOL)requestScreenRecordingPermission;
 + (BOOL)setSystemDarkModeEnabled:(BOOL)dark;
++ (BOOL)attachWindowNumber:(NSInteger)windowNumber toElevatedSkyLightSpace:(BOOL)elevated;
 
 @end
 

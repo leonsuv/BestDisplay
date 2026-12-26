@@ -56,7 +56,29 @@ final class BestDisplayAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             toggleDetachedFloatingMenu()
         }
 
-        let isAutomatedCapture = args.contains("--settings-tab") || args.contains("--detached-menu")
+        let isAutomatedCapture = args.contains("--settings-tab") || args.contains("--detached-menu") || args.contains("--osd-demo") || args.contains("--osd-glass-demo")
+        if args.contains("--osd-demo") || args.contains("--osd-glass-demo") {
+            var demoSettings = store.state.global
+            demoSettings.hideOverlaysDuringScreenshots = false
+            demoSettings.expandOSDFromNotch = args.contains("--osd-demo")
+            if args.contains("--osd-glass-demo") {
+                demoSettings.osdStyle = .underMenuBarIcon
+            }
+            let devName = store.activeDisplay.map { store.displayTitle(for: $0) } ?? "Built-in Retina Display"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                NotchAndGlassOSDPresenter.shared.present(
+                    OSDPayload(
+                        sfSymbol: "sun.max.fill",
+                        title: BDLoc.tr("Helligkeit"),
+                        deviceName: devName,
+                        normalizedValue: 0.85,
+                        valueText: "85% · 425 Nits",
+                        targetDisplayID: CGMainDisplayID()
+                    ),
+                    settings: demoSettings
+                )
+            }
+        }
         if args.contains("--permissions") || (!isAutomatedCapture && !store.isAccessibilityGranted && !store.state.global.hasDismissedPermissionsOnboarding) {
             store.isPermissionsOnboardingVisible = true
         }

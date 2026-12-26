@@ -680,7 +680,7 @@ public struct KeyboardAndOSDSettingsPane: View {
                         NotchAndGlassOSDPresenter.shared.present(
                             OSDPayload(
                                 sfSymbol: "sun.max.fill",
-                                title: "Helligkeit",
+                                title: BDLoc.tr("Helligkeit"),
                                 deviceName: store.displayTitle(for: d),
                                 normalizedValue: cfg.combinedBrightness,
                                 valueText: "\(Int((cfg.combinedBrightness * 100).rounded()))% · \(store.estimatedNits(for: d)) Nits",
@@ -742,43 +742,84 @@ public struct KeyboardAndOSDSettingsPane: View {
                             .frame(height: 112)
                             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
 
-                        // Simulated Notch / Glass Pill HUD
-                        VStack(spacing: 8) {
-                            HStack(spacing: 8) {
-                                Image(systemName: "sun.max.fill")
-                                    .foregroundStyle(accent)
-                                Text(store.state.global.showDeviceNameInOSD ? "Integriertes Display · Helligkeit" : "Helligkeit")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                Spacer()
-                                if store.state.global.showNitsInBrightnessOSD {
-                                    Text("85% · 425 Nits")
+                        // Simulated Dynamic-Island Notch / Frosted Glass Pill HUD
+                        VStack(spacing: 7) {
+                            if store.state.global.expandOSDFromNotch {
+                                HStack {
+                                    Image(systemName: "sun.max.fill")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                    Spacer()
+                                    Text("85%")
                                         .font(.system(size: 11.5, weight: .bold, design: .monospaced))
                                         .foregroundStyle(BDTheme.accentCyan)
+                                }
+                                .frame(height: 18)
+                            }
+
+                            HStack(spacing: 8) {
+                                if !store.state.global.expandOSDFromNotch {
+                                    Image(systemName: "sun.max.fill")
+                                        .foregroundStyle(.white)
+                                }
+                                Text(verbatim: store.state.global.showDeviceNameInOSD
+                                     ? "\(BDLoc.tr("Integriertes Retina-Display")) · \(BDLoc.tr("Helligkeit"))"
+                                     : BDLoc.tr("Helligkeit"))
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                Spacer(minLength: 8)
+                                if store.state.global.showNitsInBrightnessOSD {
+                                    Text("85% · 425 Nits")
+                                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(BDTheme.accentCyan)
+                                        .fixedSize()
                                 }
                             }
 
                             // 16-segment or smooth bar preview
                             HStack(spacing: store.state.global.useSegmented16BarOSD ? 2.5 : 0) {
                                 ForEach(0..<16, id: \.self) { idx in
-                                    RoundedRectangle(cornerRadius: 2)
+                                    Capsule(style: .continuous)
                                         .fill(idx < 13 ? Color.white : Color.white.opacity(0.15))
-                                        .frame(height: 6)
+                                        .frame(height: 5.5)
                                 }
                             }
                         }
                         .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-                        .frame(width: 340)
+                        .padding(.top, store.state.global.expandOSDFromNotch ? 6 : 12)
+                        .padding(.bottom, 12)
+                        .frame(width: 348)
                         .background(
-                            RoundedRectangle(cornerRadius: store.state.global.expandOSDFromNotch ? 18 : 22, style: .continuous)
-                                .fill(store.state.global.expandOSDFromNotch ? Color.black : Color.black.opacity(0.75))
+                            UnevenRoundedRectangle(
+                                topLeadingRadius: store.state.global.expandOSDFromNotch ? 0 : 20,
+                                bottomLeadingRadius: 20,
+                                bottomTrailingRadius: 20,
+                                topTrailingRadius: store.state.global.expandOSDFromNotch ? 0 : 20,
+                                style: .continuous
+                            )
+                            .fill(store.state.global.expandOSDFromNotch ? Color.black : Color(red: 0.06, green: 0.07, blue: 0.11).opacity(0.86))
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: store.state.global.expandOSDFromNotch ? 18 : 22, style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+                            UnevenRoundedRectangle(
+                                topLeadingRadius: store.state.global.expandOSDFromNotch ? 0 : 20,
+                                bottomLeadingRadius: 20,
+                                bottomTrailingRadius: 20,
+                                topTrailingRadius: store.state.global.expandOSDFromNotch ? 0 : 20,
+                                style: .continuous
+                            )
+                            .stroke(
+                                LinearGradient(
+                                    colors: store.state.global.expandOSDFromNotch
+                                        ? [.clear, .white.opacity(0.18)]
+                                        : [.white.opacity(0.22), .white.opacity(0.08)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 1
+                            )
                         )
-                        .padding(.top, store.state.global.expandOSDFromNotch ? 0 : 20)
+                        .padding(.top, store.state.global.expandOSDFromNotch ? 0 : 22)
                     }
 
                     HStack(spacing: 8) {

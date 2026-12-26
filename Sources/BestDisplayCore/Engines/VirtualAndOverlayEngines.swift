@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import CoreGraphics
+import CoreImage
 import QuartzCore
 import Metal
 import CDisplayBridge
@@ -123,9 +124,20 @@ public final class ScreenOverlayManager {
     private var cornerWindows: [CGDirectDisplayID: NSWindow] = [:]
     private var notchWindows: [CGDirectDisplayID: NSWindow] = [:]
     private var dimAndEDRWindows: [CGDirectDisplayID: NSWindow] = [:]
+    private var backdropFilterWindows: [CGDirectDisplayID: NSWindow] = [:]
     private var identifyWindows: [CGDirectDisplayID: NSWindow] = [:]
 
     private init() {}
+
+    public func allOverlayWindowNumbers() -> [Int] {
+        var ids: [Int] = []
+        for dict in [cornerWindows, notchWindows, dimAndEDRWindows, backdropFilterWindows, identifyWindows] {
+            for win in dict.values where win.windowNumber > 0 {
+                ids.append(win.windowNumber)
+            }
+        }
+        return ids
+    }
 
     private func screen(for displayID: CGDirectDisplayID) -> NSScreen? {
         NSScreen.screens.first { scr in
@@ -278,6 +290,72 @@ public final class ScreenOverlayManager {
         }
         win.contentView = hostView
         win.orderFrontRegardless()
+        _ = BDSystemBridge.attachWindowNumber(win.windowNumber, toElevatedSkyLightSpace: elevatedPriority)
+    }
+
+    // MARK: 3b. Full-Desktop Live 2D Spatial Shaders & .cube 3D-LUT WindowServer CABackdropLayer Overlay
+
+    public func updateDesktopBackdropShaders(
+        for displayID: CGDirectDisplayID,
+        filters: [CIFilter],
+        reduceGPUBitDepth: Bool,
+        elevatedPriority: Bool,
+        excludeFromScreenshots: Bool
+    ) {
+        guard !filters.isEmpty,
+              let scr = screen(for: displayID),
+              let backdropCls = NSClassFromString("CABackdropLayer") as? CALayer.Type else {
+            if let oldWin = backdropFilterWindows.removeValue(forKey: displayID) {
+                _ = BDSystemBridge.attachWindowNumber(oldWin.windowNumber, toElevatedSkyLightSpace: false)
+                oldWin.orderOut(nil)
+            }
+            return
+        }
+
+        let frame = scr.frame
+        let win = backdropFilterWindows[displayID] ?? {
+            let w = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+            w.isOpaque = false
+            w.backgroundColor = .clear
+            w.ignoresMouseEvents = true
+            w.hasShadow = false
+            w.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+            backdropFilterWindows[displayID] = w
+            return w
+        }()
+
+        win.level = elevatedPriority
+            ? NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
+            : .screenSaver
+        win.sharingType = excludeFromScreenshots ? .none : .readOnly
+        win.setFrame(frame, display: true)
+
+        let hostView = NSView(frame: NSRect(origin: .zero, size: frame.size))
+        hostView.wantsLayer = true
+        hostView.layerUsesCoreImageFilters = true
+
+        let backdropLayer = backdropCls.init()
+        backdropLayer.frame = hostView.bounds
+        backdropLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        backdropLayer.setValue(true, forKey: "enabled")
+        backdropLayer.setValue(true, forKey: "windowServerAware")
+        backdropLayer.setValue(true, forKey: "allowsInPlaceFiltering")
+        backdropLayer.setValue(true, forKey: "ignoresScreenClip")
+        backdropLayer.setValue(false, forKey: "captureOnly")
+        backdropLayer.setValue(reduceGPUBitDepth, forKey: "reducesCaptureBitDepth")
+        backdropLayer.setValue(false, forKey: "disablesOccludedBackdropBlurs")
+        backdropLayer.setValue(false, forKey: "allowsSubstituteColor")
+        backdropLayer.setValue(true, forKey: "disableFilterCache")
+        backdropLayer.setValue(0.0, forKey: "bleedAmount")
+        backdropLayer.setValue(0.0, forKey: "marginWidth")
+        backdropLayer.setValue(reduceGPUBitDepth ? 0.5 : 1.0, forKey: "scale")
+        backdropLayer.filters = filters
+
+        hostView.layer?.sublayers?.forEach { $0.removeFromSuperlayer() }
+        hostView.layer?.addSublayer(backdropLayer)
+        win.contentView = hostView
+        win.orderFrontRegardless()
+        _ = BDSystemBridge.attachWindowNumber(win.windowNumber, toElevatedSkyLightSpace: elevatedPriority)
     }
 
     // MARK: 4. Visual Display Identifier ("Visuell identifizieren")

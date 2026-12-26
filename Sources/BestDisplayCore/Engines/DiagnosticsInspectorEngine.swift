@@ -97,11 +97,14 @@ public enum DisplayInspectorBuilder {
         let hdrActive = BDSystemBridge.isHDREnabled(displayID)
         let hasVRR = Set(allModes.map { Int($0.refreshRate.rounded()) }).count > 1
         let hasPresets = !BDSystemBridge.appleDisplayPresets(displayID).isEmpty
+        let cecReport = DeviceControllerDispatcher.shared.probeHDMICEC(for: displayID)
         let sec3 = InspectorSection(title: "Fähigkeiten", rows: [
             .init(key: "Softwarebasierte Steuerung", value: "Ja"),
             .init(key: "Hardwaresteuerung (Apple)", value: yn(BDSystemBridge.canChangeHardwareBrightness(displayID))),
             .init(key: "Änderung der Farbpalette möglich", value: "Ja"),
+            .init(key: "WindowServer CABackdropLayer 2D-Shader & 3D-LUT", value: yn(NSClassFromString("CABackdropLayer") != nil)),
             .init(key: "Möglicherweise DDC-kompatibel", value: yn(BDSystemBridge.isDDCSupported(displayID))),
+            .init(key: "Apple Silicon DPCD AUX HDMI-CEC (0x03000)", value: cecReport.cecTunnelCapable ? "Verfügbar (\(cecReport.physicalAddressString))" : cecReport.statusSummary),
             .init(key: "Richtiges HiDPI wird unterstützt", value: yn(allModes.contains(where: \.isHiDPI))),
             .init(key: "Änderung der Ausrichtung wird unterstützt", value: "Ja"),
             .init(key: "Variable Wiederholrate wird unterstützt", value: yn(hasVRR)),

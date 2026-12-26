@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import SwiftUI
 import Carbon
 import CoreGraphics
 import CDisplayBridge
@@ -80,6 +81,7 @@ public final class NotchAndGlassOSDPresenter {
 
     private var osdWindow: NSWindow?
     private var hideWorkItem: DispatchWorkItem?
+    private let viewModel = OSDPresentationModel()
 
     private init() {}
 
@@ -90,33 +92,61 @@ public final class NotchAndGlassOSDPresenter {
 
         guard let scr = screen else { return }
 
-        let hasNotch = scr.safeAreaInsets.top > 0
+        let notchTop = scr.safeAreaInsets.top
+        let hasNotch = notchTop > 0
         let useNotchIsland = settings.expandOSDFromNotch && hasNotch
 
-        let width: CGFloat = useNotchIsland ? 350 : 300
-        let height: CGFloat = useNotchIsland ? (scr.safeAreaInsets.top + 54) : 64
+        // Compute exact physical MacBook camera notch width from auxiliary menu bar areas
+        let physicalNotchWidth: CGFloat = {
+            if let leftArea = scr.auxiliaryTopLeftArea,
+               let rightArea = scr.auxiliaryTopRightArea,
+               rightArea.minX > leftArea.maxX {
+                return max(150, min(240, rightArea.minX - leftArea.maxX))
+            }
+            return 188
+        }()
+
+        // Localize title & device name cleanly in the active language so languages never mix
+        var localizedPayload = payload
+        localizedPayload.title = BDLoc.tr(payload.title)
+        if let dev = payload.deviceName {
+            localizedPayload.deviceName = BDLoc.tr(dev)
+        }
+
+        let earRadius: CGFloat = useNotchIsland ? 14 : 0
+        let islandBodyWidth: CGFloat = useNotchIsland ? max(physicalNotchWidth + 168, 360) : 386
+        let windowWidth: CGFloat = islandBodyWidth + earRadius * 2
+        let windowHeight: CGFloat = useNotchIsland ? (notchTop + 56) : 70
 
         let targetFrame: NSRect
         if useNotchIsland {
+            // Sit 100% flush with the top edge of the physical display so top concave ears merge into the MacBook Notch
             targetFrame = NSRect(
-                x: scr.frame.midX - width / 2,
-                y: scr.frame.maxY - height,
-                width: width,
-                height: height
+                x: round(scr.frame.midX - windowWidth / 2),
+                y: scr.frame.maxY - windowHeight,
+                width: windowWidth,
+                height: windowHeight
             )
         } else if settings.osdStyle == .underMenuBarIcon, let anchor = anchorMenuBarFrame {
             targetFrame = NSRect(
-                x: min(scr.frame.maxX - width - 12, max(scr.frame.minX + 12, anchor.midX - width / 2)),
-                y: scr.visibleFrame.maxY - height - 10,
-                width: width,
-                height: height
+                x: min(scr.frame.maxX - windowWidth - 12, max(scr.frame.minX + 12, round(anchor.midX - windowWidth / 2))),
+                y: scr.visibleFrame.maxY - windowHeight - 10,
+                width: windowWidth,
+                height: windowHeight
+            )
+        } else if settings.osdStyle == .underMenuBarIcon {
+            targetFrame = NSRect(
+                x: round(scr.frame.midX - windowWidth / 2),
+                y: scr.visibleFrame.maxY - windowHeight - 12,
+                width: windowWidth,
+                height: windowHeight
             )
         } else {
             targetFrame = NSRect(
-                x: scr.frame.midX - width / 2,
-                y: scr.frame.minY + 130,
-                width: width,
-                height: height
+                x: round(scr.frame.midX - windowWidth / 2),
+                y: scr.frame.minY + 128,
+                width: windowWidth,
+                height: windowHeight
             )
         }
 
@@ -128,168 +158,425 @@ public final class NotchAndGlassOSDPresenter {
             w.isOpaque = false
             w.backgroundColor = .clear
             w.ignoresMouseEvents = true
-            w.level = .statusBar + 2
+            // Above menu bar & fullscreen spaces so Notch Island seamlessly covers the menu bar strip
+            w.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
+            w.sharingType = settings.hideOverlaysDuringScreenshots ? .none : .readOnly
             w.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+            w.contentView = NSHostingView(rootView: LiveOSDContainerView(model: viewModel))
             osdWindow = w
             win = w
         }
 
-        win.hasShadow = settings.osdShadow || !useNotchIsland
-        win.contentView = OSDContentView(
-            frame: NSRect(origin: .zero, size: targetFrame.size),
-            payload: payload,
+        win.sharingType = settings.hideOverlaysDuringScreenshots ? .none : .readOnly
+        win.hasShadow = useNotchIsland ? false : settings.osdShadow
+        win.setFrame(targetFrame, display: true)
+
+        let wasVisible = win.isVisible && win.alphaValue > 0.05
+        viewModel.update(
+            payload: localizedPayload,
             settings: settings,
             isNotchIsland: useNotchIsland,
-            notchTopHeight: scr.safeAreaInsets.top
+            notchHeight: notchTop,
+            physicalNotchWidth: physicalNotchWidth,
+            earRadius: earRadius
         )
 
-        if useNotchIsland && !win.isVisible {
-            let collapsed = NSRect(
-                x: scr.frame.midX - 100,
-                y: scr.frame.maxY - max(28, scr.safeAreaInsets.top),
-                width: 200,
-                height: max(28, scr.safeAreaInsets.top)
-            )
-            win.setFrame(collapsed, display: false)
+        if !wasVisible {
+            viewModel.isExpanded = false
             win.alphaValue = 1.0
             win.orderFrontRegardless()
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.22
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                win.animator().setFrame(targetFrame, display: true)
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
+                viewModel.isExpanded = true
             }
         } else {
-            win.setFrame(targetFrame, display: true)
             win.alphaValue = 1.0
             win.orderFrontRegardless()
+            if !viewModel.isExpanded {
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
+                    viewModel.isExpanded = true
+                }
+            }
         }
 
         hideWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self, weak win] in
-            guard let win else { return }
+            guard let self, let win else { return }
+            withAnimation(.easeInOut(duration: 0.22)) {
+                self.viewModel.isExpanded = false
+            }
             NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.25
+                ctx.duration = 0.24
                 win.animator().alphaValue = 0.0
             }, completionHandler: {
                 Task { @MainActor in
-                    win.orderOut(nil)
-                    _ = self
+                    if !self.viewModel.isExpanded {
+                        win.orderOut(nil)
+                    }
                 }
             })
         }
         hideWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.65, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: work)
     }
 }
 
-private final class OSDContentView: NSView {
-    let payload: OSDPayload
-    let settings: GlobalAppSettings
-    let isNotchIsland: Bool
-    let notchTopHeight: CGFloat
+@MainActor
+private final class OSDPresentationModel: ObservableObject {
+    @Published var payload = OSDPayload(sfSymbol: "sun.max.fill", title: "Brightness", normalizedValue: 0.85, valueText: "85%")
+    @Published var settings = GlobalAppSettings()
+    @Published var isNotchIsland: Bool = false
+    @Published var notchHeight: CGFloat = 32
+    @Published var physicalNotchWidth: CGFloat = 188
+    @Published var earRadius: CGFloat = 14
+    @Published var isExpanded: Bool = true
 
-    init(frame: NSRect, payload: OSDPayload, settings: GlobalAppSettings, isNotchIsland: Bool, notchTopHeight: CGFloat) {
+    func update(
+        payload: OSDPayload,
+        settings: GlobalAppSettings,
+        isNotchIsland: Bool,
+        notchHeight: CGFloat,
+        physicalNotchWidth: CGFloat,
+        earRadius: CGFloat
+    ) {
         self.payload = payload
         self.settings = settings
         self.isNotchIsland = isNotchIsland
-        self.notchTopHeight = notchTopHeight
-        super.init(frame: frame)
+        self.notchHeight = max(28, notchHeight)
+        self.physicalNotchWidth = physicalNotchWidth
+        self.earRadius = earRadius
+    }
+}
+
+/// Exact flush-top Dynamic-Island Notch path with concave top-left & top-right bezel shoulder ears
+/// and continuous rounded bottom corners — zero top border line so it melts into the physical MacBook Notch.
+private struct DynamicIslandNotchShape: Shape {
+    var earRadius: CGFloat
+    var bottomRadius: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let er = min(earRadius, rect.width * 0.15)
+        let br = min(bottomRadius, (rect.height - er) * 0.85)
+        let leftWallX = rect.minX + er
+        let rightWallX = rect.maxX - er
+
+        var p = Path()
+        p.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        // Top-left concave bezel ear curving from top edge (y=0) smoothly down into left vertical wall
+        p.addQuadCurve(
+            to: CGPoint(x: leftWallX, y: rect.minY + er),
+            control: CGPoint(x: leftWallX, y: rect.minY)
+        )
+        // Left vertical wall down to bottom-left corner
+        p.addLine(to: CGPoint(x: leftWallX, y: rect.maxY - br))
+        // Bottom-left convex superellipse corner
+        p.addQuadCurve(
+            to: CGPoint(x: leftWallX + br, y: rect.maxY),
+            control: CGPoint(x: leftWallX, y: rect.maxY)
+        )
+        // Bottom horizontal edge
+        p.addLine(to: CGPoint(x: rightWallX - br, y: rect.maxY))
+        // Bottom-right convex superellipse corner
+        p.addQuadCurve(
+            to: CGPoint(x: rightWallX, y: rect.maxY - br),
+            control: CGPoint(x: rightWallX, y: rect.maxY)
+        )
+        // Right vertical wall up to top-right concave bezel ear
+        p.addLine(to: CGPoint(x: rightWallX, y: rect.minY + er))
+        // Top-right concave bezel ear curving out to top screen edge (y=0)
+        p.addQuadCurve(
+            to: CGPoint(x: rect.maxX, y: rect.minY),
+            control: CGPoint(x: rightWallX, y: rect.minY)
+        )
+        p.closeSubpath()
+        return p
+    }
+}
+
+private struct OSDVisualEffectGlass: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let v = NSVisualEffectView()
+        v.material = .hudWindow
+        v.blendingMode = .behindWindow
+        v.state = .active
+        v.appearance = NSAppearance(named: .darkAqua)
+        return v
+    }
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.state = .active
+    }
+}
+
+private struct LiveOSDContainerView: View {
+    @ObservedObject var model: OSDPresentationModel
+
+    private var isXDRBoost: Bool {
+        (model.payload.normalizedValue ?? 0) > 1.01
     }
 
-    required init?(coder: NSCoder) { nil }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let radius: CGFloat = isNotchIsland ? 22 : (settings.useRoundedOSDStyle ? 24 : 12)
-        let bgPath = NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius)
-
-        if isNotchIsland {
-            NSColor.black.setFill()
-            bgPath.fill()
-            NSColor.white.withAlphaComponent(0.14).setStroke()
-            bgPath.lineWidth = 1.0
-            bgPath.stroke()
-        } else {
-            NSColor(calibratedRed: 0.10, green: 0.11, blue: 0.14, alpha: 0.90).setFill()
-            bgPath.fill()
-            NSColor.white.withAlphaComponent(0.18).setStroke()
-            bgPath.lineWidth = 1.0
-            bgPath.stroke()
+    private var accentColor: Color {
+        if isXDRBoost {
+            return Color(red: 1.0, green: 0.78, blue: 0.24)
         }
+        return Color(red: 0.34, green: 0.76, blue: 1.0)
+    }
 
-        let contentHeight: CGFloat = isNotchIsland ? (bounds.height - notchTopHeight) : bounds.height
-        let contentMidY: CGFloat = contentHeight * 0.5
-
-        // SF Symbol Icon
-        if let img = NSImage(systemSymbolName: payload.sfSymbol, accessibilityDescription: payload.title) {
-            let cfg = NSImage.SymbolConfiguration(pointSize: 17, weight: .semibold)
-            let sym = img.withSymbolConfiguration(cfg) ?? img
-            let iconRect = NSRect(x: 18, y: contentMidY - 10, width: 22, height: 20)
-            sym.draw(in: iconRect)
+    private var headerTitle: String {
+        if model.settings.showDeviceNameInOSD,
+           let dev = model.payload.deviceName,
+           !dev.isEmpty {
+            return "\(dev) · \(model.payload.title)"
         }
+        return model.payload.title
+    }
 
-        // Top line: Device name / Title + Value/Nits
-        let titleStr: String
-        if settings.showDeviceNameInOSD, let dev = payload.deviceName, !dev.isEmpty {
-            titleStr = "\(dev) · \(payload.title)"
-        } else {
-            titleStr = payload.title
+    private var wingRightBadge: String {
+        if isXDRBoost {
+            return "XDR"
         }
-
-        let titleAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
-            .foregroundColor: NSColor.white.withAlphaComponent(0.92)
-        ]
-        (titleStr as NSString).draw(at: NSPoint(x: 48, y: contentMidY + 5), withAttributes: titleAttrs)
-
-        if settings.showNumericValueInOSD, let valText = payload.valueText {
-            let valAttrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .bold),
-                .foregroundColor: NSColor(calibratedRed: 0.45, green: 0.78, blue: 1.0, alpha: 1.0)
-            ]
-            let size = (valText as NSString).size(withAttributes: valAttrs)
-            (valText as NSString).draw(at: NSPoint(x: bounds.width - size.width - 18, y: contentMidY + 5), withAttributes: valAttrs)
+        if let vt = model.payload.valueText, vt.contains("·") {
+            let parts = vt.components(separatedBy: "·")
+            if let first = parts.first?.trimmingCharacters(in: .whitespaces), !first.isEmpty {
+                return first
+            }
         }
+        if let v = model.payload.normalizedValue {
+            return "\(Int((v * 100.0).rounded()))%"
+        }
+        return model.payload.valueText ?? ""
+    }
 
-        // Bar (16-segment or continuous + XDR boost cyan/gold highlight above 100%)
-        if let val = payload.normalizedValue {
-            let barX: CGFloat = 48
-            let barW: CGFloat = bounds.width - 66
-            let barY: CGFloat = contentMidY - 11
-            let barH: CGFloat = 7
+    private var shelfRightValue: String? {
+        guard model.settings.showNumericValueInOSD,
+              let vt = model.payload.valueText,
+              !vt.isEmpty else { return nil }
+        if model.isNotchIsland && vt.contains("·") {
+            // Top-right notch wing already shows the percentage; show the clean Nits / secondary telemetry here without repeating!
+            let parts = vt.components(separatedBy: "·")
+            if parts.count >= 2 {
+                return parts.dropFirst().joined(separator: "·").trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return vt
+    }
 
-            if settings.useSegmented16BarOSD {
-                let segments = 16
-                let gap: CGFloat = 2.5
-                let segW = (barW - CGFloat(segments - 1) * gap) / CGFloat(segments)
-                let filledFloat = min(1.0, max(0.0, val)) * Double(segments)
+    var body: some View {
+        Group {
+            if model.isNotchIsland {
+                notchIslandBody
+            } else {
+                floatingLiquidGlassBody
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
 
-                for s in 0..<segments {
-                    let sx = barX + CGFloat(s) * (segW + gap)
-                    let segRect = NSRect(x: sx, y: barY, width: segW, height: barH)
-                    let segPath = NSBezierPath(roundedRect: segRect, xRadius: 2.5, yRadius: 2.5)
-                    let fillFrac = min(1.0, max(0.0, filledFloat - Double(s)))
-                    NSColor.white.withAlphaComponent(0.14).setFill()
-                    segPath.fill()
-                    if fillFrac > 0.01 {
-                        let activeColor = val > 1.01
-                            ? NSColor(calibratedRed: 1.0, green: 0.78, blue: 0.25, alpha: 1.0)
-                            : NSColor.white
-                        activeColor.withAlphaComponent(CGFloat(0.35 + 0.65 * fillFrac)).setFill()
-                        let partRect = NSRect(x: sx, y: barY, width: segW * CGFloat(fillFrac), height: barH)
-                        NSBezierPath(roundedRect: partRect, xRadius: 2.5, yRadius: 2.5).fill()
+    // MARK: 1. Native MacBook Dynamic-Island Notch HUD
+
+    private var notchIslandBody: some View {
+        let shape = DynamicIslandNotchShape(earRadius: model.earRadius, bottomRadius: 20)
+        let wingWidth = max(44, ((356 - model.physicalNotchWidth) * 0.5) - 10)
+
+        return VStack(spacing: 0) {
+            // Upper Notch Wing Row (flanks the physical camera housing — never renders under the camera!)
+            HStack(spacing: 0) {
+                HStack(spacing: 6) {
+                    Image(systemName: model.payload.sfSymbol)
+                        .symbolRenderingMode(.hierarchical)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(isXDRBoost ? accentColor : .white)
+                }
+                .frame(width: wingWidth, height: model.notchHeight, alignment: .center)
+
+                // Exact physical MacBook Notch camera exclusion zone
+                Spacer(minLength: model.physicalNotchWidth)
+
+                HStack(spacing: 4) {
+                    if model.settings.showNumericValueInOSD && !wingRightBadge.isEmpty {
+                        Text(verbatim: wingRightBadge)
+                            .font(.system(size: 12, weight: .bold, design: .monospaced))
+                            .foregroundStyle(accentColor)
+                            .lineLimit(1)
                     }
                 }
-            } else {
-                let track = NSBezierPath(roundedRect: NSRect(x: barX, y: barY, width: barW, height: barH), xRadius: 3.5, yRadius: 3.5)
-                NSColor.white.withAlphaComponent(0.15).setFill()
-                track.fill()
-                let fillW = barW * CGFloat(min(1.0, max(0.0, val)))
-                if fillW > 1 {
-                    let fill = NSBezierPath(roundedRect: NSRect(x: barX, y: barY, width: fillW, height: barH), xRadius: 3.5, yRadius: 3.5)
-                    NSColor.white.setFill()
-                    fill.fill()
+                .frame(width: wingWidth, height: model.notchHeight, alignment: .center)
+            }
+            .padding(.horizontal, model.earRadius + 8)
+
+            // Lower Expanded Dynamic-Island Shelf (Title + Nits + 16-Segment / Smooth Bar)
+            VStack(spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text(verbatim: headerTitle)
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 8)
+
+                    if let valText = shelfRightValue {
+                        Text(verbatim: valText)
+                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.62))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+
+                if let val = model.payload.normalizedValue {
+                    osdProgressMeter(value: val)
                 }
             }
+            .padding(.horizontal, model.earRadius + 16)
+            .padding(.top, 4)
+            .padding(.bottom, 13)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(
+            shape.fill(Color.black)
+        )
+        .overlay(
+            // Rim highlight fades to 0 at the top screen edge so there is NEVER a visible top seam!
+            shape.stroke(
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0.0),
+                        .init(color: .clear, location: 0.22),
+                        .init(color: .white.opacity(0.16), location: 0.65),
+                        .init(color: accentColor.opacity(0.28), location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ),
+                lineWidth: 1.0
+            )
+        )
+        .scaleEffect(x: model.isExpanded ? 1.0 : 0.72, y: model.isExpanded ? 1.0 : 0.52, anchor: .top)
+        .opacity(model.isExpanded ? 1.0 : 0.0)
+    }
+
+    // MARK: 2. Floating Frosted Liquid-Glass Pill HUD (Non-Notch / Classic / Under Menu Bar)
+
+    private var floatingLiquidGlassBody: some View {
+        let radius: CGFloat = model.settings.useRoundedOSDStyle ? 20 : 13
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+
+        return HStack(spacing: 13) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [accentColor.opacity(0.26), accentColor.opacity(0.08)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 40, height: 40)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(accentColor.opacity(0.38), lineWidth: 0.8)
+                    )
+
+                Image(systemName: model.payload.sfSymbol)
+                    .symbolRenderingMode(.hierarchical)
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(isXDRBoost ? accentColor : .white)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text(verbatim: headerTitle)
+                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.95))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 8)
+
+                    if model.settings.showNumericValueInOSD,
+                       let valText = model.payload.valueText,
+                       !valText.isEmpty {
+                        Text(verbatim: valText)
+                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(accentColor)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+
+                if let val = model.payload.normalizedValue {
+                    osdProgressMeter(value: val)
+                }
+            }
+        }
+        .padding(.horizontal, 15)
+        .padding(.vertical, 13)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            ZStack {
+                OSDVisualEffectGlass()
+                Color(red: 0.05, green: 0.06, blue: 0.09).opacity(0.68)
+            }
+            .clipShape(shape)
+        )
+        .overlay(
+            shape.strokeBorder(
+                LinearGradient(
+                    colors: [.white.opacity(0.24), .white.opacity(0.08)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                lineWidth: 1.0
+            )
+        )
+        .scaleEffect(model.isExpanded ? 1.0 : 0.94)
+        .opacity(model.isExpanded ? 1.0 : 0.0)
+    }
+
+    // MARK: 3. Precision 16-Segment & Continuous Liquid Progress Meter
+
+    @ViewBuilder
+    private func osdProgressMeter(value: Double) -> some View {
+        let clamped = min(1.0, max(0.0, value > 1.01 ? min(1.0, value / 1.6) : value))
+        let fillGradient = LinearGradient(
+            colors: isXDRBoost
+                ? [Color(red: 1.0, green: 0.68, blue: 0.16), Color(red: 1.0, green: 0.88, blue: 0.42)]
+                : [Color.white.opacity(0.92), accentColor],
+            startPoint: .leading,
+            endPoint: .trailing
+        )
+
+        if model.settings.useSegmented16BarOSD {
+            let segments = 16
+            let filledFloat = min(1.0, max(0.0, value)) * Double(segments)
+            HStack(spacing: 3) {
+                ForEach(0..<segments, id: \.self) { idx in
+                    let frac = min(1.0, max(0.0, filledFloat - Double(idx)))
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule(style: .continuous)
+                                .fill(Color.white.opacity(0.13))
+                            if frac > 0.01 {
+                                Capsule(style: .continuous)
+                                    .fill(isXDRBoost ? AnyShapeStyle(fillGradient) : AnyShapeStyle(Color.white))
+                                    .frame(width: max(2, geo.size.width * CGFloat(frac)))
+                            }
+                        }
+                    }
+                    .frame(height: 6)
+                }
+            }
+            .frame(height: 6)
+        } else {
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule(style: .continuous)
+                        .fill(Color.white.opacity(0.14))
+                    Capsule(style: .continuous)
+                        .fill(fillGradient)
+                        .frame(width: max(6, geo.size.width * CGFloat(clamped)))
+                }
+            }
+            .frame(height: 6)
         }
     }
 }

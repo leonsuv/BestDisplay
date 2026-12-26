@@ -29,7 +29,180 @@ public enum VirtualRemoteKey: String, CaseIterable, Identifiable {
 public final class DeviceControllerDispatcher {
     public static let shared = DeviceControllerDispatcher()
 
+    private let cecQueue = DispatchQueue(label: "com.leonsuv.BestDisplay.HDMICEC", qos: .userInitiated)
+
     private init() {}
+
+    // MARK: - Native Apple Silicon Hardware HDMI-CEC (DisplayPort AUX DPCD 0x03000 Tunnel)
+
+    public struct HDMICECStatusReport: Equatable, Sendable {
+        public let dpcdAvailable: Bool
+        public let dpcdRevision: String
+        public let cecTunnelCapable: Bool
+        public let cecSnoopingCapable: Bool
+        public let cecMultipleLACapable: Bool
+        public let cecTunnelEnabled: Bool
+        public let logicalAddressMask: UInt16
+        public let physicalAddress: UInt16
+        public let physicalAddressString: String
+        public let statusSummary: String
+    }
+
+    public enum HDMICECFrameBuilder {
+        public static let initiatorPlayback1: UInt8 = 0x04 // Logical Address 4 (Playback Device 1)
+        public static let destinationTV: UInt8 = 0x00      // Logical Address 0 (TV)
+        public static let destinationAudioSystem: UInt8 = 0x05 // Logical Address 5 (AVR / Soundbar)
+        public static let destinationBroadcast: UInt8 = 0x0F
+
+        public static func imageViewOnFrame(initiator: UInt8 = initiatorPlayback1, destination: UInt8 = destinationTV) -> Data {
+            Data([((initiator & 0x0F) << 4) | (destination & 0x0F), 0x04])
+        }
+
+        public static func standbyFrame(initiator: UInt8 = initiatorPlayback1, destination: UInt8 = destinationTV) -> Data {
+            Data([((initiator & 0x0F) << 4) | (destination & 0x0F), 0x36])
+        }
+
+        public static func activeSourceFrame(physicalAddress: UInt16, initiator: UInt8 = initiatorPlayback1) -> Data {
+            Data([
+                ((initiator & 0x0F) << 4) | destinationBroadcast,
+                0x82,
+                UInt8((physicalAddress >> 8) & 0xFF),
+                UInt8(physicalAddress & 0xFF)
+            ])
+        }
+
+        public static func userControlPressedFrame(uiCommand: UInt8, initiator: UInt8 = initiatorPlayback1, destination: UInt8 = destinationTV) -> Data {
+            Data([((initiator & 0x0F) << 4) | (destination & 0x0F), 0x44, uiCommand])
+        }
+
+        public static func userControlReleasedFrame(initiator: UInt8 = initiatorPlayback1, destination: UInt8 = destinationTV) -> Data {
+            Data([((initiator & 0x0F) << 4) | (destination & 0x0F), 0x45])
+        }
+
+        public static func uiCommand(for key: VirtualRemoteKey) -> UInt8? {
+            switch key {
+            case .enter:       return 0x00 // Select
+            case .up:          return 0x01
+            case .down:        return 0x02
+            case .left:        return 0x03
+            case .right:       return 0x04
+            case .home:        return 0x09 // Root Menu
+            case .menu:        return 0x0A // Setup Menu
+            case .back:        return 0x0D // Exit
+            case .inputSource: return 0x34 // Input Select
+            case .power:       return 0x40 // Power
+            case .volumeUp:    return 0x41 // Volume Up
+            case .volumeDown:  return 0x42 // Volume Down
+            case .mute:        return 0x43 // Mute
+            case .serviceMenu: return 0x0B // Contents Menu
+            }
+        }
+    }
+
+    public func probeHDMICEC(for displayID: CGDirectDisplayID) -> HDMICECStatusReport {
+        let raw = BDSystemBridge.hdmiCECCapabilityReport(forDisplay: displayID)
+        return HDMICECStatusReport(
+            dpcdAvailable: (raw["dpcdAvailable"] as? NSNumber)?.boolValue ?? false,
+            dpcdRevision: (raw["dpcdRevision"] as? String) ?? "1.4",
+            cecTunnelCapable: (raw["cecTunnelCapable"] as? NSNumber)?.boolValue ?? false,
+            cecSnoopingCapable: (raw["cecSnoopingCapable"] as? NSNumber)?.boolValue ?? false,
+            cecMultipleLACapable: (raw["cecMultipleLACapable"] as? NSNumber)?.boolValue ?? false,
+            cecTunnelEnabled: (raw["cecTunnelEnabled"] as? NSNumber)?.boolValue ?? false,
+            logicalAddressMask: (raw["logicalAddressMask"] as? NSNumber)?.uint16Value ?? 0,
+            physicalAddress: (raw["physicalAddress"] as? NSNumber)?.uint16Value ?? 0x1000,
+            physicalAddressString: (raw["physicalAddressString"] as? String) ?? "1.0.0.0",
+            statusSummary: (raw["statusSummary"] as? String) ?? "Unavailable"
+        )
+    }
+
+    private func cecOptions(from config: DeviceControlConfig) -> (destinationLA: UInt8, manageTunnel: Bool) {
+        let ep = config.endpoints[.hdmiCEC]
+        let dstStr = (ep?.hostIP ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let dst: UInt8
+        if dstStr == "audio" || dstStr == "avr" || dstStr == "5" || dstStr == "0x5" {
+            dst = HDMICECFrameBuilder.destinationAudioSystem
+        } else if let parsed = UInt8(dstStr), parsed <= 15 {
+            dst = parsed
+        } else {
+            dst = HDMICECFrameBuilder.destinationTV
+        }
+        let manageTunnel = (ep?.authKey == "manageTunnel")
+        return (dst, manageTunnel)
+    }
+
+    public func sendHDMICECUserControl(
+        _ uiCode: UInt8,
+        destinationLA: UInt8 = HDMICECFrameBuilder.destinationTV,
+        manageTunnel: Bool = false,
+        for displayID: CGDirectDisplayID
+    ) {
+        let press = HDMICECFrameBuilder.userControlPressedFrame(uiCommand: uiCode, destination: destinationLA)
+        let release = HDMICECFrameBuilder.userControlReleasedFrame(destination: destinationLA)
+        cecQueue.async {
+            let ok = BDSystemBridge.sendHDMICECFrame(
+                press,
+                claimLogicalAddress: true,
+                manageTunnelControl: manageTunnel,
+                clearPendingStatus: true,
+                forDisplay: displayID
+            )
+            if ok {
+                usleep(35000)
+                _ = BDSystemBridge.sendHDMICECFrame(
+                    release,
+                    claimLogicalAddress: true,
+                    manageTunnelControl: manageTunnel,
+                    clearPendingStatus: true,
+                    forDisplay: displayID
+                )
+            }
+            ConsoleLogStore.shared.log(
+                .hardware,
+                subsystem: "HDMI-CEC",
+                String(format: "DPCD AUX CEC UserControl 0x%02X -> LA 0x%X on display %u -> %@", uiCode, destinationLA, displayID, ok ? "OK" : "unsupported/no-ack")
+            )
+        }
+    }
+
+    public func sendHDMICECPower(
+        on: Bool,
+        switchActiveSource: Bool = true,
+        destinationLA: UInt8 = HDMICECFrameBuilder.destinationTV,
+        manageTunnel: Bool = false,
+        for displayID: CGDirectDisplayID
+    ) {
+        let edid = BDSystemBridge.readEDID(forDisplay: displayID, directI2C: false)
+        let phys = BDSystemBridge.hdmiPhysicalAddress(fromEDID: edid)
+        cecQueue.async {
+            if on {
+                let wakeFrame = HDMICECFrameBuilder.imageViewOnFrame(destination: destinationLA)
+                let okWake = BDSystemBridge.sendHDMICECFrame(wakeFrame, claimLogicalAddress: true, manageTunnelControl: manageTunnel, clearPendingStatus: true, forDisplay: displayID)
+                if switchActiveSource {
+                    usleep(45000)
+                    let activeFrame = HDMICECFrameBuilder.activeSourceFrame(physicalAddress: phys)
+                    _ = BDSystemBridge.sendHDMICECFrame(activeFrame, claimLogicalAddress: true, manageTunnelControl: manageTunnel, clearPendingStatus: true, forDisplay: displayID)
+                }
+                ConsoleLogStore.shared.log(.hardware, subsystem: "HDMI-CEC", String(format: "Sent CEC <Image View On> + <Active Source 0x%04X> on display %u -> %@", phys, displayID, okWake ? "OK" : "no-ack"))
+            } else {
+                let standby = HDMICECFrameBuilder.standbyFrame(destination: destinationLA)
+                let ok = BDSystemBridge.sendHDMICECFrame(standby, claimLogicalAddress: true, manageTunnelControl: manageTunnel, clearPendingStatus: true, forDisplay: displayID)
+                ConsoleLogStore.shared.log(.hardware, subsystem: "HDMI-CEC", "Sent CEC <Standby> on display \(displayID) -> \(ok ? "OK" : "no-ack")")
+            }
+        }
+    }
+
+    public func sendHDMICECActiveSource(
+        physicalAddress: UInt16? = nil,
+        manageTunnel: Bool = false,
+        for displayID: CGDirectDisplayID
+    ) {
+        let phys = physicalAddress ?? BDSystemBridge.hdmiPhysicalAddress(fromEDID: BDSystemBridge.readEDID(forDisplay: displayID, directI2C: false))
+        let frame = HDMICECFrameBuilder.activeSourceFrame(physicalAddress: phys)
+        cecQueue.async {
+            let ok = BDSystemBridge.sendHDMICECFrame(frame, claimLogicalAddress: true, manageTunnelControl: manageTunnel, clearPendingStatus: true, forDisplay: displayID)
+            ConsoleLogStore.shared.log(.hardware, subsystem: "HDMI-CEC", String(format: "Broadcast CEC <Active Source 0x%04X> on display %u -> %@", phys, displayID, ok ? "OK" : "no-ack"))
+        }
+    }
 
     // MARK: - DDC/CI VCP Standard Codes (0x10 Brightness, 0x12 Contrast, 0x60 Input, 0x62 Volume, 0x8D Mute, 0xD6 Power)
 
@@ -122,6 +295,7 @@ public final class DeviceControllerDispatcher {
     }
 
     public func setAudioVolume(_ normalized: Double, for displayID: CGDirectDisplayID, config: inout DeviceControlConfig) {
+        let prev = config.softwareAudioVolume
         let clamped = min(1.0, max(0.0, normalized))
         config.softwareAudioVolume = clamped
 
@@ -130,6 +304,13 @@ public final class DeviceControllerDispatcher {
             _ = BDSystemBridge.setVolume(Float(clamped), forAudioDevice: dev.deviceID)
         } else if config.enabledControllers.contains(.ddcCI) {
             _ = setDDCVolume(clamped, for: displayID)
+        }
+
+        // Dispatch relative HDMI-CEC Volume Up / Down over DisplayPort AUX DPCD tunnel when enabled
+        if config.enabledControllers.contains(.hdmiCEC) && abs(clamped - prev) > 0.001 {
+            let opts = cecOptions(from: config)
+            let uiCmd: UInt8 = clamped >= prev ? 0x41 : 0x42
+            sendHDMICECUserControl(uiCmd, destinationLA: opts.destinationLA, manageTunnel: opts.manageTunnel, for: displayID)
         }
 
         // Dispatch to network Smart-TV / AVR controllers if active
@@ -157,14 +338,27 @@ public final class DeviceControllerDispatcher {
                 _ = setDDCMute(newMute, for: displayID)
             }
         }
+        if config.enabledControllers.contains(.hdmiCEC) {
+            let opts = cecOptions(from: config)
+            sendHDMICECUserControl(0x43, destinationLA: opts.destinationLA, manageTunnel: opts.manageTunnel, for: displayID)
+        }
         config.softwareAudioMuted = newMute
         return newMute
     }
 
-    // MARK: - Smart TV / AVR Virtual Remote Key Dispatch (LG webOS, Samsung Tizen, Philips, Yamaha, WOL)
+    // MARK: - Smart TV / AVR & Apple Silicon DPCD HDMI-CEC Virtual Remote Key Dispatch
 
-    public func sendRemoteKey(_ key: VirtualRemoteKey, config: DeviceControlConfig) {
+    public func sendRemoteKey(_ key: VirtualRemoteKey, for displayID: CGDirectDisplayID = CGMainDisplayID(), config: DeviceControlConfig) {
         ConsoleLogStore.shared.log(.hardware, subsystem: "SmartRemote", "Dispatching virtual remote key \(key.rawValue)")
+
+        if config.enabledControllers.contains(.hdmiCEC) {
+            let opts = cecOptions(from: config)
+            if key == .inputSource {
+                sendHDMICECActiveSource(manageTunnel: opts.manageTunnel, for: displayID)
+            } else if let uiCode = HDMICECFrameBuilder.uiCommand(for: key) {
+                sendHDMICECUserControl(uiCode, destinationLA: opts.destinationLA, manageTunnel: opts.manageTunnel, for: displayID)
+            }
+        }
 
         for controller in config.enabledControllers {
             guard let ep = config.endpoints[controller], !ep.hostIP.isEmpty else { continue }

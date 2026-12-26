@@ -211,6 +211,48 @@ PLIST
 
 echo -n "APPL????" > "$CONTENTS/PkgInfo"
 
-echo "==> [4/4] Ad-hoc signing BestDisplay.app..."
-codesign --force --deep -i com.leonsuv.BestDisplay --sign - "$APP_DIR"
+echo "==> [4/4] Signing BestDisplay.app with persistent local developer certificate..."
+SIGN_DIR="$HOME/Library/Application Support/BestDisplay/Signing"
+SIGN_KC="$SIGN_DIR/bestdisplay-signing.keychain-db"
+SIGN_CN="BestDisplay Local Developer"
+SIGN_PASS="bestdisplay-oss-local"
+
+mkdir -p "$SIGN_DIR"
+if [ ! -f "$SIGN_KC" ]; then
+    TMP_SIGN="$(mktemp -d)"
+    cat > "$TMP_SIGN/cs.cnf" <<'OPENSSL_CNF'
+[req]
+distinguished_name = dn
+x509_extensions = v3_cs
+prompt = no
+[dn]
+CN = BestDisplay Local Developer
+O = BestDisplay Open Source
+[v3_cs]
+keyUsage = critical, digitalSignature
+extendedKeyUsage = critical, codeSigning
+basicConstraints = critical, CA:FALSE
+OPENSSL_CNF
+    if openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TMP_SIGN/cs.key" -out "$TMP_SIGN/cs.crt" -days 3650 -config "$TMP_SIGN/cs.cnf" 2>/dev/null \
+       && openssl pkcs12 -export -out "$TMP_SIGN/cs.p12" -inkey "$TMP_SIGN/cs.key" -in "$TMP_SIGN/cs.crt" -passout "pass:$SIGN_PASS" -legacy 2>/dev/null; then
+        security create-keychain -p "$SIGN_PASS" "$SIGN_KC"
+        security set-keychain-settings "$SIGN_KC"
+        security unlock-keychain -p "$SIGN_PASS" "$SIGN_KC"
+        security import "$TMP_SIGN/cs.p12" -k "$SIGN_KC" -P "$SIGN_PASS" -T /usr/bin/codesign >/dev/null
+        security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$SIGN_PASS" "$SIGN_KC" >/dev/null
+    fi
+    rm -rf "$TMP_SIGN"
+fi
+
+if [ -f "$SIGN_KC" ] && security unlock-keychain -p "$SIGN_PASS" "$SIGN_KC" 2>/dev/null; then
+    codesign --force --deep --keychain "$SIGN_KC" -i com.leonsuv.BestDisplay -s "$SIGN_CN" "$APP_DIR"
+else
+    codesign --force --deep -i com.leonsuv.BestDisplay --sign - "$APP_DIR"
+fi
+
+if [ -w "/Applications" ]; then
+    rm -rf "/Applications/BestDisplay.app"
+    cp -R "$APP_DIR" "/Applications/BestDisplay.app"
+    echo "==> Synced signed bundle to /Applications/BestDisplay.app"
+fi
 echo "==> Done! App bundle created at: $APP_DIR"

@@ -171,6 +171,9 @@ public final class MetalCIRenderView: MTKView, MTKViewDelegate {
 
 public final class LiveStreamCaptureController: NSObject, SCStreamOutput, SCStreamDelegate {
     private var scStream: SCStream?
+    private var lastCapturedSize: (Int, Int) = (1920, 1080)
+    private var currentShowsCursor: Bool = true
+    private var currentTargetFPS: Int = 60
     private let sampleQueue = DispatchQueue(label: "com.bestdisplay.scstream.output", qos: .userInteractive)
     public weak var renderView: MetalCIRenderView?
 
@@ -188,17 +191,24 @@ public final class LiveStreamCaptureController: NSObject, SCStreamOutput, SCStre
         targetFPS: Int = 60
     ) async throws {
         await stop()
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         guard let scDisp = content.displays.first(where: { $0.displayID == sourceDisplayID }) ?? content.displays.first else {
             throw NSError(domain: "BestDisplay.Stream", code: 404, userInfo: [NSLocalizedDescriptionKey: "Quell-Display für ScreenCaptureKit nicht gefunden."])
         }
 
-        let excludedSCWindows = content.windows.filter { excludingWindowNumbers.contains(Int($0.windowID)) }
+        let excludedSet = Set(excludingWindowNumbers)
+        let excludedSCWindows = content.windows.filter { excludedSet.contains(Int($0.windowID)) }
         let filter = SCContentFilter(display: scDisp, excludingWindows: excludedSCWindows)
 
+        let capW = max(640, scDisp.width * 2)
+        let capH = max(400, scDisp.height * 2)
+        self.lastCapturedSize = (capW, capH)
+        self.currentShowsCursor = showsCursor
+        self.currentTargetFPS = targetFPS
+
         let cfg = SCStreamConfiguration()
-        cfg.width = max(640, scDisp.width * 2)
-        cfg.height = max(400, scDisp.height * 2)
+        cfg.width = capW
+        cfg.height = capH
         cfg.showsCursor = showsCursor
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(5, min(120, targetFPS))))
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
@@ -208,7 +218,25 @@ public final class LiveStreamCaptureController: NSObject, SCStreamOutput, SCStre
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
         try await stream.startCapture()
         self.scStream = stream
-        ConsoleLogStore.shared.log(.info, subsystem: "Stream/PiP", "Started SCStream on display \(sourceDisplayID) @ \(targetFPS) FPS")
+        ConsoleLogStore.shared.log(.info, subsystem: "Stream/PiP", "Started SCStream on display \(sourceDisplayID) @ \(targetFPS) FPS (excluded \(excludedSCWindows.count) windows)")
+    }
+
+    public func updateLiveParameters(showsCursor: Bool, targetFPS: Int) {
+        let clampedFPS = max(5, min(120, targetFPS))
+        guard showsCursor != currentShowsCursor || clampedFPS != currentTargetFPS,
+              let stream = scStream else { return }
+        currentShowsCursor = showsCursor
+        currentTargetFPS = clampedFPS
+        let cfg = SCStreamConfiguration()
+        cfg.width = lastCapturedSize.0
+        cfg.height = lastCapturedSize.1
+        cfg.showsCursor = showsCursor
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(clampedFPS))
+        cfg.pixelFormat = kCVPixelFormatType_32BGRA
+        cfg.queueDepth = 3
+        Task {
+            try? await stream.updateConfiguration(cfg)
+        }
     }
 
     public func startSingleWindowStream(windowID: CGWindowID, targetFPS: Int = 60) async throws {

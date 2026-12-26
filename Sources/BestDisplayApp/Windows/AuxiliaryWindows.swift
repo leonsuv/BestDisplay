@@ -1,29 +1,35 @@
 import SwiftUI
 import AppKit
+import Combine
 import UniformTypeIdentifiers
 import BestDisplayCore
+import CDisplayBridge
 
 // MARK: - Live PiP, Fullscreen Stream & Floating Video-Filter Window Orchestrator
 
 @MainActor
-public final class PiPAndStreamWindowOrchestrator {
+public final class PiPAndStreamWindowOrchestrator: NSObject, NSWindowDelegate {
     public static let shared = PiPAndStreamWindowOrchestrator()
 
     private struct ActiveSession {
         let window: NSWindow
         let renderView: MetalCIRenderView
         let capture: LiveStreamCaptureController
+        let isSelfOverlay: Bool
     }
 
     private var pipSessions: [UUID: ActiveSession] = [:]
     private var streamSessions: [UUID: ActiveSession] = [:]
     private var filterMagnifierSession: ActiveSession?
 
-    private init() {}
+    private override init() {
+        super.init()
+    }
 
     public func syncWithStore(_ store: AppStateStore) {
         var desiredPiPIDs = Set<UUID>()
         var desiredStreamIDs = Set<UUID>()
+        let overlayWindowNums = ScreenOverlayManager.shared.allOverlayWindowNumbers()
 
         for disp in store.displays {
             guard let cfg = store.state.perDisplay[disp.key] else { continue }
@@ -38,14 +44,18 @@ public final class PiPAndStreamWindowOrchestrator {
                 } else {
                     session = createPiPSession(pip: pip, title: "\(store.displayTitle(for: disp)) – \(pip.name)")
                     pipSessions[pip.id] = session
-                    let excludedNums = pip.excludePiPWindow ? [session.window.windowNumber] : []
+                    var excludedNums = overlayWindowNums
+                    if pip.excludePiPWindow && session.window.windowNumber > 0 {
+                        excludedNums.append(session.window.windowNumber)
+                    }
+                    let finalExcluded = excludedNums
                     let fps = pip.targetFPS
                     let cursor = pip.showCursor
                     let dispID = disp.displayID
                     Task {
                         try? await session.capture.startDisplayStream(
                             sourceDisplayID: dispID,
-                            excludingWindowNumbers: excludedNums,
+                            excludingWindowNumbers: finalExcluded,
                             showsCursor: cursor,
                             targetFPS: fps
                         )
@@ -54,24 +64,34 @@ public final class PiPAndStreamWindowOrchestrator {
                 applyPiPProperties(pip, dispCfg: cfg, lut: lut, to: session)
             }
 
-            // 2. Display Streams
+            // 2. Display Streams (Self-Stream + Cross-Display Stream)
             for st in cfg.streams where st.isRunning {
                 desiredStreamIDs.insert(st.id)
+                let wantSelfOverlay = st.selfStreamWithVideoFilter
                 let session: ActiveSession
-                if let existing = streamSessions[st.id] {
+                if let existing = streamSessions[st.id], existing.isSelfOverlay == wantSelfOverlay {
                     session = existing
                 } else {
-                    let targetID = st.selfStreamWithVideoFilter ? disp.displayID : (st.targetDisplayID ?? disp.displayID)
-                    session = createFullscreenStreamSession(targetDisplayID: targetID, selfOverlay: st.selfStreamWithVideoFilter)
+                    if let old = streamSessions.removeValue(forKey: st.id) {
+                        old.window.orderOut(nil)
+                        let oldCap = old.capture
+                        Task { await oldCap.stop() }
+                    }
+                    let targetID = wantSelfOverlay ? disp.displayID : (st.targetDisplayID ?? disp.displayID)
+                    session = createFullscreenStreamSession(targetDisplayID: targetID, selfOverlay: wantSelfOverlay)
                     streamSessions[st.id] = session
-                    let excludedNums = [session.window.windowNumber]
+                    var excludedNums = overlayWindowNums
+                    if session.window.windowNumber > 0 {
+                        excludedNums.append(session.window.windowNumber)
+                    }
+                    let finalExcluded = excludedNums
                     let fps = st.targetFPS
                     let cursor = st.showCursor
                     let srcID = disp.displayID
                     Task {
                         try? await session.capture.startDisplayStream(
                             sourceDisplayID: srcID,
-                            excludingWindowNumbers: excludedNums,
+                            excludingWindowNumbers: finalExcluded,
                             showsCursor: cursor,
                             targetFPS: fps
                         )
@@ -83,6 +103,7 @@ public final class PiPAndStreamWindowOrchestrator {
 
         // Teardown stopped PiP sessions
         for (id, sess) in pipSessions where !desiredPiPIDs.contains(id) {
+            sess.window.delegate = nil
             sess.window.orderOut(nil)
             let cap = sess.capture
             Task { await cap.stop() }
@@ -91,6 +112,8 @@ public final class PiPAndStreamWindowOrchestrator {
 
         // Teardown stopped Stream sessions
         for (id, sess) in streamSessions where !desiredStreamIDs.contains(id) {
+            sess.window.delegate = nil
+            _ = BDSystemBridge.attachWindowNumber(sess.window.windowNumber, toElevatedSkyLightSpace: false)
             sess.window.orderOut(nil)
             let cap = sess.capture
             Task { await cap.stop() }
@@ -107,9 +130,14 @@ public final class PiPAndStreamWindowOrchestrator {
                     backing: .buffered,
                     defer: false
                 )
-                win.title = "BestDisplay Videofilter-Fenster"
+                win.title = BDLoc.tr("Videofilter-Fenster")
                 win.level = .floating
                 win.isMovableByWindowBackground = true
+                win.isReleasedWhenClosed = false
+                // CRITICAL: Always exclude the Video-Filter window from ScreenCaptureKit at WindowServer level!
+                win.sharingType = .none
+                win.delegate = self
+
                 let rv = MetalCIRenderView(frame: NSRect(origin: .zero, size: rect.size))
                 rv.autoresizingMask = [.width, .height]
                 win.contentView = rv
@@ -118,20 +146,26 @@ public final class PiPAndStreamWindowOrchestrator {
                 let cap = LiveStreamCaptureController()
                 cap.renderView = rv
                 cap.applyFilters = true
-                cap.filterValues = store.settingsBinding(for: disp.key).adjustments
-                let winNum = win.windowNumber
+                let cfg = store.settingsBinding(for: disp.key)
+                cap.filterValues = cfg.adjustments
+                cap.loaded3DLUT = store.loaded3DLUT(for: cfg.active3DLUTID)
+                var excluded = overlayWindowNums
+                if win.windowNumber > 0 { excluded.append(win.windowNumber) }
+                let finalExcluded = excluded
                 let dispID = disp.displayID
                 Task {
-                    try? await cap.startDisplayStream(sourceDisplayID: dispID, excludingWindowNumbers: [winNum], showsCursor: true, targetFPS: 60)
+                    try? await cap.startDisplayStream(sourceDisplayID: dispID, excludingWindowNumbers: finalExcluded, showsCursor: true, targetFPS: 60)
                 }
-                filterMagnifierSession = ActiveSession(window: win, renderView: rv, capture: cap)
+                filterMagnifierSession = ActiveSession(window: win, renderView: rv, capture: cap, isSelfOverlay: false)
             } else if let sess = filterMagnifierSession, let disp = store.activeDisplay {
                 let cfg = store.settingsBinding(for: disp.key)
+                sess.window.sharingType = .none
                 sess.capture.applyFilters = true
                 sess.capture.filterValues = cfg.adjustments
                 sess.capture.loaded3DLUT = store.loaded3DLUT(for: cfg.active3DLUTID)
             }
         } else if let sess = filterMagnifierSession {
+            sess.window.delegate = nil
             sess.window.orderOut(nil)
             let cap = sess.capture
             Task { await cap.stop() }
@@ -139,15 +173,55 @@ public final class PiPAndStreamWindowOrchestrator {
         }
     }
 
+    public func windowWillClose(_ notification: Notification) {
+        guard let closedWin = notification.object as? NSWindow else { return }
+        let store = AppStateStore.shared
+
+        // 1. Video-Filter Magnifier closed via titlebar X -> immediately tear down SCStream so 0% CPU leaks!
+        if let sess = filterMagnifierSession, sess.window === closedWin {
+            let cap = sess.capture
+            filterMagnifierSession = nil
+            Task { await cap.stop() }
+            if store.isVideoFilterWindowVisible {
+                store.isVideoFilterWindowVisible = false
+            }
+            if let disp = store.activeDisplay {
+                store.applyVisualPipeline(for: disp)
+            }
+            return
+        }
+
+        // 2. PiP window closed via titlebar X -> mark pip.isRunning = false & stop SCStream
+        for (pipID, sess) in pipSessions where sess.window === closedWin {
+            let cap = sess.capture
+            pipSessions.removeValue(forKey: pipID)
+            Task { await cap.stop() }
+            for disp in store.displays {
+                if let idx = store.state.perDisplay[disp.key]?.pipConfigs.firstIndex(where: { $0.id == pipID }) {
+                    store.state.perDisplay[disp.key]?.pipConfigs[idx].isRunning = false
+                    store.applyVisualPipeline(for: disp)
+                }
+            }
+            store.saveState()
+            return
+        }
+    }
+
     private func createPiPSession(pip: PiPWindowConfig, title: String) -> ActiveSession {
-        let style: NSWindow.StyleMask = pip.showTitlebarAndControls
-            ? [.titled, .closable, .resizable, .miniaturizable]
-            : [.borderless, .resizable]
+        var style: NSWindow.StyleMask = pip.showTitlebarAndControls
+            ? [.titled, .closable, .miniaturizable]
+            : [.borderless]
+        if !pip.preventResize {
+            style.insert(.resizable)
+        }
         let rect = NSRect(x: 160, y: 160, width: 520, height: 338)
         let win = NSWindow(contentRect: rect, styleMask: style, backing: .buffered, defer: false)
         win.title = title
         win.isMovableByWindowBackground = true
+        win.isReleasedWhenClosed = false
+        win.sharingType = pip.excludePiPWindow ? .none : .readOnly
         win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        win.delegate = self
 
         let rv = MetalCIRenderView(frame: NSRect(origin: .zero, size: rect.size))
         rv.autoresizingMask = [.width, .height]
@@ -156,7 +230,7 @@ public final class PiPAndStreamWindowOrchestrator {
 
         let cap = LiveStreamCaptureController()
         cap.renderView = rv
-        return ActiveSession(window: win, renderView: rv, capture: cap)
+        return ActiveSession(window: win, renderView: rv, capture: cap, isSelfOverlay: false)
     }
 
     private func applyPiPProperties(_ pip: PiPWindowConfig, dispCfg: PerDisplaySettings, lut: Loaded3DLUTCube?, to session: ActiveSession) {
@@ -166,11 +240,21 @@ public final class PiPAndStreamWindowOrchestrator {
         case .floatingAboveWindows: win.level = .floating
         case .aboveMenuBarAndDock: win.level = .statusBar + 1
         }
+        if pip.preventResize {
+            win.styleMask.remove(.resizable)
+        } else {
+            win.styleMask.insert(.resizable)
+        }
+        win.sharingType = (pip.excludePiPWindow || dispCfg.preventOverlaysInScreenshots) ? .none : .readOnly
         win.isMovable = !pip.lockPosition
         win.isMovableByWindowBackground = !pip.lockPosition
         win.ignoresMouseEvents = pip.clickThrough
         win.hasShadow = pip.windowShadow
         win.alphaValue = CGFloat(pip.alpha)
+
+        session.renderView.wantsLayer = true
+        session.renderView.layer?.borderWidth = pip.highlightOnMouseHover ? 1.5 : 0.0
+        session.renderView.layer?.borderColor = pip.highlightOnMouseHover ? NSColor.systemCyan.withAlphaComponent(0.75).cgColor : nil
 
         if pip.snap25PercentSteps, let scr = win.screen {
             win.resizeIncrements = NSSize(width: max(64, scr.frame.width * 0.25), height: max(64, scr.frame.height * 0.25))
@@ -191,6 +275,7 @@ public final class PiPAndStreamWindowOrchestrator {
         session.capture.loaded3DLUT = lut
         session.capture.cropEnabled = pip.cropEnabled
         session.capture.cropRect = pip.cropRect
+        session.capture.updateLiveParameters(showsCursor: pip.showCursor, targetFPS: pip.targetFPS)
     }
 
     private func createFullscreenStreamSession(targetDisplayID: CGDirectDisplayID, selfOverlay: Bool) -> ActiveSession {
@@ -202,8 +287,12 @@ public final class PiPAndStreamWindowOrchestrator {
         win.backgroundColor = .clear
         win.hasShadow = false
         win.ignoresMouseEvents = selfOverlay
+        win.isReleasedWhenClosed = false
+        // CRITICAL: Self-Stream window MUST ALWAYS have sharingType = .none so ScreenCaptureKit NEVER captures
+        // its own output (which previously caused a 60 Hz positive/negative white-black feedback loop!).
+        win.sharingType = selfOverlay ? .none : .readOnly
         win.level = selfOverlay ? NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()) - 1) : .screenSaver
-        win.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
+        win.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
 
         let rv = MetalCIRenderView(frame: NSRect(origin: .zero, size: scr.frame.size))
         rv.autoresizingMask = [.width, .height]
@@ -212,12 +301,14 @@ public final class PiPAndStreamWindowOrchestrator {
 
         let cap = LiveStreamCaptureController()
         cap.renderView = rv
-        return ActiveSession(window: win, renderView: rv, capture: cap)
+        return ActiveSession(window: win, renderView: rv, capture: cap, isSelfOverlay: selfOverlay)
     }
 
     private func applyStreamProperties(_ st: DisplayStreamConfig, dispCfg: PerDisplaySettings, lut: Loaded3DLUTCube?, to session: ActiveSession) {
         session.window.alphaValue = CGFloat(st.alpha)
-        session.window.sharingType = dispCfg.preventOverlaysInScreenshots ? .none : .readOnly
+        // NEVER set a self-overlay stream window to .readOnly!
+        session.window.sharingType = (session.isSelfOverlay || dispCfg.preventOverlaysInScreenshots) ? .none : .readOnly
+        _ = BDSystemBridge.attachWindowNumber(session.window.windowNumber, toElevatedSkyLightSpace: st.showOnLockScreen)
 
         session.renderView.pixelPerfect1to1 = st.pixelPerfect1to1
         session.renderView.integerScaling = st.integerScaling
@@ -236,6 +327,7 @@ public final class PiPAndStreamWindowOrchestrator {
         session.capture.loaded3DLUT = lut
         session.capture.cropEnabled = st.cropEnabled
         session.capture.cropRect = st.cropRect
+        session.capture.updateLiveParameters(showsCursor: st.showCursor, targetFPS: st.targetFPS)
     }
 }
 
@@ -249,15 +341,17 @@ public struct VirtualRemoteView: View {
     }
 
     public var body: some View {
+        let dispID = store.activeDisplay?.displayID ?? CGMainDisplayID()
         let cfg = store.activeDisplay.map { store.settingsBinding(for: $0.key).deviceControl } ?? DeviceControlConfig()
 
         VStack(spacing: 14) {
             HStack {
-                Label("Smart-TV & AVR Fernbedienung", systemImage: "av.remote.fill")
+                Label(BDLoc.tr("Smart-TV & AVR Fernbedienung"), systemImage: "av.remote.fill")
                     .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.white)
                 Spacer()
                 Button {
-                    DeviceControllerDispatcher.shared.sendRemoteKey(.power, config: cfg)
+                    DeviceControllerDispatcher.shared.sendRemoteKey(.power, for: dispID, config: cfg)
                 } label: {
                     Image(systemName: "power")
                         .font(.system(size: 13, weight: .bold))
@@ -270,48 +364,51 @@ public struct VirtualRemoteView: View {
 
             // D-Pad
             VStack(spacing: 8) {
-                remoteBtn("chevron.up", .up, cfg: cfg)
+                remoteBtn("chevron.up", .up, dispID: dispID, cfg: cfg)
                 HStack(spacing: 14) {
-                    remoteBtn("chevron.left", .left, cfg: cfg)
-                    remoteBtn("circle.inset.filled", .enter, cfg: cfg, size: 46)
-                    remoteBtn("chevron.right", .right, cfg: cfg)
+                    remoteBtn("chevron.left", .left, dispID: dispID, cfg: cfg)
+                    remoteBtn("circle.inset.filled", .enter, dispID: dispID, cfg: cfg, size: 46)
+                    remoteBtn("chevron.right", .right, dispID: dispID, cfg: cfg)
                 }
-                remoteBtn("chevron.down", .down, cfg: cfg)
+                remoteBtn("chevron.down", .down, dispID: dispID, cfg: cfg)
             }
             .padding(.vertical, 6)
 
             HStack(spacing: 12) {
-                remoteBtn("arrow.uturn.backward", .back, cfg: cfg)
-                remoteBtn("house.fill", .home, cfg: cfg)
-                remoteBtn("line.3.horizontal", .menu, cfg: cfg)
-                remoteBtn("cable.connector", .inputSource, cfg: cfg)
+                remoteBtn("arrow.uturn.backward", .back, dispID: dispID, cfg: cfg)
+                remoteBtn("house.fill", .home, dispID: dispID, cfg: cfg)
+                remoteBtn("line.3.horizontal", .menu, dispID: dispID, cfg: cfg)
+                remoteBtn("cable.connector", .inputSource, dispID: dispID, cfg: cfg)
             }
 
             Divider()
 
             HStack(spacing: 14) {
-                remoteBtn("speaker.minus.fill", .volumeDown, cfg: cfg)
-                remoteBtn("speaker.slash.fill", .mute, cfg: cfg)
-                remoteBtn("speaker.plus.fill", .volumeUp, cfg: cfg)
+                remoteBtn("speaker.minus.fill", .volumeDown, dispID: dispID, cfg: cfg)
+                remoteBtn("speaker.slash.fill", .mute, dispID: dispID, cfg: cfg)
+                remoteBtn("speaker.plus.fill", .volumeUp, dispID: dispID, cfg: cfg)
             }
 
-            Button("Samsung Servicemenü-Sequenz senden") {
-                DeviceControllerDispatcher.shared.sendRemoteKey(.serviceMenu, config: cfg)
+            BespokeButton("Samsung Servicemenü-Sequenz senden", icon: "wrench.and.screwdriver", style: .glass, compact: true) {
+                DeviceControllerDispatcher.shared.sendRemoteKey(.serviceMenu, for: dispID, config: cfg)
             }
-            .controlSize(.small)
         }
         .padding(18)
-        .frame(width: 260)
+        .frame(width: 268)
+        .background(SettingsPalette.windowBg)
+        .preferredColorScheme(.dark)
     }
 
-    private func remoteBtn(_ icon: String, _ key: VirtualRemoteKey, cfg: DeviceControlConfig, size: CGFloat = 38) -> some View {
+    private func remoteBtn(_ icon: String, _ key: VirtualRemoteKey, dispID: CGDirectDisplayID, cfg: DeviceControlConfig, size: CGFloat = 38) -> some View {
         Button {
-            DeviceControllerDispatcher.shared.sendRemoteKey(key, config: cfg)
+            DeviceControllerDispatcher.shared.sendRemoteKey(key, for: dispID, config: cfg)
         } label: {
             Image(systemName: icon)
                 .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.white)
                 .frame(width: size, height: size)
-                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.09)))
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.08)))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
         }
         .buttonStyle(.plain)
     }
@@ -338,12 +435,12 @@ public struct CalibrationTestSuiteView: View {
     public var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Label("BestDisplay Display-Test & Kalibrierungs-Suite", systemImage: "checkerboard.rectangle")
+                Label(BDLoc.tr("BestDisplay Display-Test & Kalibrierungs-Suite"), systemImage: "checkerboard.rectangle")
                     .font(.system(size: 13.5, weight: .bold))
                 Spacer()
-                Picker("Testbild", selection: $selected) {
+                Picker(BDLoc.tr("Testbild"), selection: $selected) {
                     ForEach(Pattern.allCases) { p in
-                        Text(p.rawValue).tag(p)
+                        Text(verbatim: BDLoc.tr(p.rawValue)).tag(p)
                     }
                 }
                 .frame(width: 270)
@@ -416,7 +513,7 @@ public struct LiveConsoleWindowView: View {
 
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Label("BestDisplay Live-Konsole", systemImage: "terminal.fill")
+                Label(BDLoc.tr("BestDisplay Live-Konsole"), systemImage: "terminal.fill")
                     .font(.system(size: 14.5, weight: .bold, design: .rounded))
                     .foregroundStyle(.white)
                 BespokeTextInput("Logs filtern...", text: $filterText, icon: "magnifyingglass", width: 250)
@@ -541,6 +638,7 @@ public struct DisplayInspectorSheetView: View {
 public struct PermissionsOnboardingView: View {
     @ObservedObject var store: AppStateStore
     public var onDismiss: () -> Void
+    private let livePollTimer = Timer.publish(every: 0.75, on: .main, in: .common).autoconnect()
 
     public init(store: AppStateStore, onDismiss: @escaping () -> Void) {
         self.store = store
@@ -576,6 +674,7 @@ public struct PermissionsOnboardingView: View {
                     Text(verbatim: BDLoc.tr("100 % lokal ohne Telemetrie — Berechtigungen schalten Medientasten & PiP-Streams frei."))
                         .font(.system(size: 12))
                         .foregroundStyle(.white.opacity(0.58))
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -612,9 +711,14 @@ public struct PermissionsOnboardingView: View {
                 }
             }
 
-            HStack {
+            HStack(spacing: 10) {
                 BespokeButton("Status prüfen", icon: "arrow.clockwise", style: .glass, compact: true) {
                     store.refreshPermissions()
+                }
+                if !store.isAccessibilityGranted {
+                    BespokeButton("Signatur neu koppeln", icon: "key.radiowaves.forward.fill", style: .glass, compact: true) {
+                        store.repairAndRequestAccessibilityPermission()
+                    }
                 }
                 Spacer()
                 BespokeButton(
@@ -630,9 +734,15 @@ public struct PermissionsOnboardingView: View {
             }
         }
         .padding(24)
-        .frame(width: 560)
+        .frame(width: 580)
         .background(SettingsPalette.windowBg)
         .environment(\.locale, Locale(identifier: store.state.global.languageCode))
         .preferredColorScheme(.dark)
+        .onAppear {
+            store.refreshPermissions()
+        }
+        .onReceive(livePollTimer) { _ in
+            store.refreshPermissions()
+        }
     }
 }

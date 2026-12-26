@@ -56,12 +56,27 @@ typedef void (*CGDisplayForceToGrayFn)(bool);
 typedef bool (*CGDisplayUsesForceToGrayFn)(void);
 typedef void (*CGDisplaySetInvertedPolarityFn)(bool);
 
-// IOAVService (Apple Silicon DCPAVServiceProxy I2C / DDC / EDID)
+// IOAVService (Apple Silicon DCPAVServiceProxy I2C / DDC / EDID) & IODPDevice (DisplayPort AUX DPCD / HDMI-CEC Tunneling)
 typedef CFTypeRef BDIOAVServiceRef;
+typedef CFTypeRef BDIODPDeviceRef;
 typedef BDIOAVServiceRef (*IOAVServiceCreateWithServiceFn)(CFAllocatorRef, io_service_t);
+typedef uint32_t (*IOAVServiceGetLocationFn)(BDIOAVServiceRef);
 typedef IOReturn (*IOAVServiceReadI2CFn)(BDIOAVServiceRef, uint32_t chipAddress, uint32_t offset, void *outputBuffer, uint32_t outputBufferSize);
 typedef IOReturn (*IOAVServiceWriteI2CFn)(BDIOAVServiceRef, uint32_t chipAddress, uint32_t dataAddress, void *inputBuffer, uint32_t inputBufferSize);
 typedef IOReturn (*IOAVServiceCopyEDIDFn)(BDIOAVServiceRef, CFDataRef *outData);
+
+typedef BDIODPDeviceRef (*IODPDeviceCreateWithServiceFn)(CFAllocatorRef, io_service_t);
+typedef BDIODPDeviceRef (*IODPDeviceCreateWithLocationFn)(CFAllocatorRef, uint32_t);
+typedef IOReturn (*IODPDeviceReadDPCDFn)(BDIODPDeviceRef, uint32_t address, void *buffer, uint32_t length);
+typedef IOReturn (*IODPDeviceWriteDPCDFn)(BDIODPDeviceRef, uint32_t address, const void *buffer, uint32_t length);
+
+// SkyLight Elevated Space APIs (HyperSpace full-desktop compositor overlay above Notification Center / Full-Screen Spaces)
+typedef uint32_t (*SLSMainConnectionIDFn)(void);
+typedef uint64_t (*SLSSpaceCreateFn)(uint32_t cid, int type, CFDictionaryRef _Nullable options);
+typedef CGError (*SLSSpaceSetAbsoluteLevelFn)(uint32_t cid, uint64_t sid, int level);
+typedef CGError (*SLSShowSpacesFn)(uint32_t cid, CFArrayRef spaceIDs);
+typedef CGError (*SLSAddWindowsToSpacesFn)(uint32_t cid, CFArrayRef windowIDs, CFArrayRef spaceIDs);
+typedef CGError (*SLSRemoveWindowsFromSpacesFn)(uint32_t cid, CFArrayRef windowIDs, CFArrayRef spaceIDs);
 
 // IOHIDEventSystemClient (Ambient Light Sensor Lux)
 typedef CFTypeRef BDIOHIDEventSystemClientRef;
@@ -1121,6 +1136,312 @@ typedef struct {
     return nil;
 }
 
+#pragma mark - Apple Silicon DisplayPort AUX DPCD & Hardware HDMI-CEC Tunneling (0x03000..0x03031)
+
++ (uint16_t)hdmiPhysicalAddressFromEDID:(nullable NSData *)edidData {
+    if (!edidData || edidData.length < 256) return 0x1000;
+    const uint8_t *bytes = (const uint8_t *)edidData.bytes;
+    size_t numBlocks = edidData.length / 128;
+    for (size_t b = 1; b < numBlocks; b++) {
+        const uint8_t *ext = bytes + (b * 128);
+        if (ext[0] != 0x02) continue; // CEA-861 Extension Tag
+        uint8_t dtdStart = ext[2];
+        if (dtdStart <= 4 || dtdStart > 127) continue;
+        size_t offset = 4;
+        while (offset < dtdStart) {
+            uint8_t header = ext[offset];
+            uint8_t tag = (header >> 5) & 0x07;
+            uint8_t len = header & 0x1F;
+            if (offset + 1 + len > dtdStart) break;
+            // Vendor-Specific Data Block (tag == 3) with HDMI IEEE OUI 0x000C03 (little-endian: 0x03, 0x0C, 0x00)
+            if (tag == 3 && len >= 5) {
+                if (ext[offset + 1] == 0x03 && ext[offset + 2] == 0x0C && ext[offset + 3] == 0x00) {
+                    uint16_t phys = ((uint16_t)ext[offset + 4] << 8) | (uint16_t)ext[offset + 5];
+                    return phys != 0 ? phys : 0x1000;
+                }
+            }
+            offset += 1 + len;
+        }
+    }
+    return 0x1000;
+}
+
++ (nullable BDIODPDeviceRef)copyDPDeviceForDisplay:(CGDirectDisplayID)displayID {
+    void *ioKit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+    if (!ioKit) return NULL;
+    IODPDeviceCreateWithServiceFn createSvcFn = (IODPDeviceCreateWithServiceFn)dlsym(ioKit, "IODPDeviceCreateWithService");
+    IODPDeviceCreateWithLocationFn createLocFn = (IODPDeviceCreateWithLocationFn)dlsym(ioKit, "IODPDeviceCreateWithLocation");
+    IOAVServiceGetLocationFn avLocFn = (IOAVServiceGetLocationFn)dlsym(ioKit, "IOAVServiceGetLocation");
+
+    // 1. Primary path (exact match via IOAVService location, identical to BetterDisplay's ARM64 bridge)
+    if (createLocFn && avLocFn && !CGDisplayIsBuiltin(displayID)) {
+        BDIOAVServiceRef av = [self copyAVServiceForDisplay:displayID];
+        if (av) {
+            uint32_t loc = avLocFn(av);
+            CFRelease(av);
+            BDIODPDeviceRef dpByLoc = createLocFn(kCFAllocatorDefault, loc);
+            if (dpByLoc) return dpByLoc;
+        }
+    }
+
+    if (!createSvcFn) return NULL;
+
+    // 2. Direct IORegistry service lookup on DCPDPDeviceProxy / AppleDCPDPTXRemotePortUFP
+    BOOL wantBuiltin = CGDisplayIsBuiltin(displayID) != 0;
+    CGDirectDisplayID activeIDs[16] = {0};
+    uint32_t activeCount = 0;
+    CGGetActiveDisplayList(16, activeIDs, &activeCount);
+    uint32_t targetExternalOrdinal = 0;
+    uint32_t curExt = 0;
+    for (uint32_t i = 0; i < activeCount; i++) {
+        if (!CGDisplayIsBuiltin(activeIDs[i])) {
+            if (activeIDs[i] == displayID) {
+                targetExternalOrdinal = curExt;
+                break;
+            }
+            curExt++;
+        }
+    }
+
+    const char *dpClasses[] = { "DCPDPDeviceProxy", "AppleDCPDPTXRemotePortUFP" };
+    for (size_t c = 0; c < 2; c++) {
+        io_iterator_t iter = IO_OBJECT_NULL;
+        if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(dpClasses[c]), &iter) != KERN_SUCCESS) {
+            continue;
+        }
+        BDIODPDeviceRef fallback = NULL;
+        BDIODPDeviceRef matched = NULL;
+        uint32_t extIdx = 0;
+        io_service_t svc = IO_OBJECT_NULL;
+        while ((svc = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
+            CFTypeRef locProp = IORegistryEntryCreateCFProperty(svc, CFSTR("Location"), kCFAllocatorDefault, 0);
+            NSString *locStr = locProp ? [(__bridge id)locProp description] : @"";
+            if (locProp) CFRelease(locProp);
+            BOOL isExternal = [locStr isEqualToString:@"External"] || locStr.length == 0;
+            if ((wantBuiltin && [locStr isEqualToString:@"Embedded"]) || (!wantBuiltin && isExternal)) {
+                BDIODPDeviceRef candidate = createSvcFn(kCFAllocatorDefault, svc);
+                IOObjectRelease(svc);
+                if (candidate) {
+                    if (wantBuiltin || extIdx == targetExternalOrdinal) {
+                        matched = candidate;
+                        break;
+                    }
+                    if (!fallback) {
+                        fallback = candidate;
+                    } else {
+                        CFRelease(candidate);
+                    }
+                    extIdx++;
+                }
+            } else {
+                IOObjectRelease(svc);
+            }
+        }
+        IOObjectRelease(iter);
+        if (matched) {
+            if (fallback) CFRelease(fallback);
+            return matched;
+        }
+        if (fallback) return fallback;
+    }
+    return NULL;
+}
+
++ (nullable NSData *)dpcdReadForDisplay:(CGDirectDisplayID)displayID address:(uint32_t)address length:(uint32_t)length {
+    if (length == 0 || length > 4096) return nil;
+    BDIODPDeviceRef dp = [self copyDPDeviceForDisplay:displayID];
+    if (!dp) return nil;
+    void *ioKit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+    IODPDeviceReadDPCDFn readFn = ioKit ? (IODPDeviceReadDPCDFn)dlsym(ioKit, "IODPDeviceReadDPCD") : NULL;
+    if (!readFn) {
+        CFRelease(dp);
+        return nil;
+    }
+    NSMutableData *buf = [NSMutableData dataWithLength:length];
+    IOReturn kr = readFn(dp, address, buf.mutableBytes, length);
+    CFRelease(dp);
+    return (kr == kIOReturnSuccess) ? buf : nil;
+}
+
++ (BOOL)dpcdWriteForDisplay:(CGDirectDisplayID)displayID address:(uint32_t)address data:(NSData *)data {
+    if (!data || data.length == 0 || data.length > 256) return NO;
+    BDIODPDeviceRef dp = [self copyDPDeviceForDisplay:displayID];
+    if (!dp) return NO;
+    void *ioKit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+    IODPDeviceWriteDPCDFn writeFn = ioKit ? (IODPDeviceWriteDPCDFn)dlsym(ioKit, "IODPDeviceWriteDPCD") : NULL;
+    if (!writeFn) {
+        CFRelease(dp);
+        return NO;
+    }
+    IOReturn kr = writeFn(dp, address, data.bytes, (uint32_t)data.length);
+    CFRelease(dp);
+    return kr == kIOReturnSuccess;
+}
+
++ (NSDictionary<NSString *, id> *)hdmiCECCapabilityReportForDisplay:(CGDirectDisplayID)displayID {
+    NSData *edid = [self readEDIDForDisplay:displayID directI2C:NO];
+    uint16_t phys = [self hdmiPhysicalAddressFromEDID:edid];
+    NSString *physStr = [NSString stringWithFormat:@"%u.%u.%u.%u",
+                         (phys >> 12) & 0xF, (phys >> 8) & 0xF, (phys >> 4) & 0xF, phys & 0xF];
+
+    if (CGDisplayIsBuiltin(displayID)) {
+        return @{
+            @"dpcdAvailable": @NO,
+            @"cecTunnelCapable": @NO,
+            @"cecTunnelEnabled": @NO,
+            @"physicalAddress": @(phys),
+            @"physicalAddressString": physStr,
+            @"statusSummary": @"Internal Apple panel (HDMI-CEC applies to external HDMI / USB-C DP-to-HDMI displays)"
+        };
+    }
+
+    // Read VESA DPCD 0x00000..0x00002 (receiver rev/rate/lanes) and 0x03000..0x0300F (CEC-Tunneling-over-AUX)
+    // Note: Never write 0x03001 during status/report probing to keep built-in HDMI wake states untouched.
+    NSData *baseCaps = [self dpcdReadForDisplay:displayID address:0x00000 length:4];
+    NSData *cecRegs  = [self dpcdReadForDisplay:displayID address:0x03000 length:16];
+    if (!cecRegs || cecRegs.length < 16) {
+        return @{
+            @"dpcdAvailable": @(baseCaps != nil),
+            @"cecTunnelCapable": @NO,
+            @"cecTunnelEnabled": @NO,
+            @"physicalAddress": @(phys),
+            @"physicalAddressString": physStr,
+            @"statusSummary": baseCaps ? @"DPCD link active, 0x03000 CEC tunnel unavailable on this sink" : @"No external DPCD AUX tunnel detected"
+        };
+    }
+
+    const uint8_t *c = (const uint8_t *)cecRegs.bytes;
+    uint8_t cap  = c[0x00]; // 0x03000 CEC_TUNNELING_CAPABILITY
+    uint8_t ctrl = c[0x01]; // 0x03001 CEC_TUNNELING_CONTROL
+    uint8_t irq  = c[0x02]; // 0x03002 CEC_TUNNELING_IRQ_FLAGS
+    uint16_t laMask = (uint16_t)c[0x0E] | ((uint16_t)c[0x0F] << 8); // 0x0300E..0x0300F
+
+    BOOL tunnelCapable = (cap & 0x01) != 0;
+    BOOL snoopCapable  = (cap & 0x02) != 0;
+    BOOL multiLACapable = (cap & 0x04) != 0;
+    BOOL tunnelEnabled = (ctrl & 0x01) != 0;
+
+    uint8_t dpRev = baseCaps.length > 0 ? ((const uint8_t *)baseCaps.bytes)[0] : 0x14;
+    NSString *revStr = [NSString stringWithFormat:@"%u.%u", (dpRev >> 4) & 0xF, dpRev & 0xF];
+    NSString *summary = tunnelCapable
+        ? [NSString stringWithFormat:@"DPCD %@ CEC Tunnel Ready (%@, LA Mask 0x%04X, Phys %@)",
+           revStr, tunnelEnabled ? @"Tunnel Active" : @"Tunnel Standby", laMask, physStr]
+        : [NSString stringWithFormat:@"DPCD %@ active — sink/adapter does not advertise 0x03000 CEC tunneling", revStr];
+
+    return @{
+        @"dpcdAvailable": @YES,
+        @"dpcdRevision": revStr,
+        @"cecTunnelCapable": @(tunnelCapable),
+        @"cecSnoopingCapable": @(snoopCapable),
+        @"cecMultipleLACapable": @(multiLACapable),
+        @"cecTunnelEnabled": @(tunnelEnabled),
+        @"cecIRQFlags": @(irq),
+        @"logicalAddressMask": @(laMask),
+        @"physicalAddress": @(phys),
+        @"physicalAddressString": physStr,
+        @"statusSummary": summary
+    };
+}
+
++ (BOOL)sendHDMICECFrame:(NSData *)frame
+     claimLogicalAddress:(BOOL)claimLA
+     manageTunnelControl:(BOOL)manageTunnel
+      clearPendingStatus:(BOOL)clearStatus
+              forDisplay:(CGDirectDisplayID)displayID {
+    if (!frame || frame.length == 0 || frame.length > 16 || CGDisplayIsBuiltin(displayID)) {
+        return NO;
+    }
+    BDIODPDeviceRef dp = [self copyDPDeviceForDisplay:displayID];
+    if (!dp) return NO;
+
+    void *ioKit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+    IODPDeviceReadDPCDFn readFn   = ioKit ? (IODPDeviceReadDPCDFn)dlsym(ioKit, "IODPDeviceReadDPCD") : NULL;
+    IODPDeviceWriteDPCDFn writeFn = ioKit ? (IODPDeviceWriteDPCDFn)dlsym(ioKit, "IODPDeviceWriteDPCD") : NULL;
+    if (!readFn || !writeFn) {
+        CFRelease(dp);
+        return NO;
+    }
+
+    // 1. Check 0x03000 CEC_TUNNELING_CAPABILITY & 0x03001 CEC_TUNNELING_CONTROL
+    uint8_t headerRegs[3] = {0};
+    if (readFn(dp, 0x03000, headerRegs, 3) != kIOReturnSuccess || (headerRegs[0] & 0x01) == 0) {
+        CFRelease(dp);
+        return NO;
+    }
+    if ((headerRegs[1] & 0x01) == 0) {
+        if (!manageTunnel) {
+            CFRelease(dp);
+            return NO;
+        }
+        uint8_t enabledCtrl = headerRegs[1] | 0x01;
+        if (writeFn(dp, 0x03001, &enabledCtrl, 1) != kIOReturnSuccess) {
+            CFRelease(dp);
+            return NO;
+        }
+        usleep(5000);
+    }
+
+    // 2. Temporarily claim initiator logical address in 0x0300E..0x0300F if needed
+    const uint8_t *frameBytes = (const uint8_t *)frame.bytes;
+    uint8_t srcLA = (frameBytes[0] >> 4) & 0x0F;
+    uint8_t origMaskBytes[2] = {0, 0};
+    BOOL maskModified = NO;
+    if (claimLA && srcLA < 15 && readFn(dp, 0x0300E, origMaskBytes, 2) == kIOReturnSuccess) {
+        uint16_t origMask = (uint16_t)origMaskBytes[0] | ((uint16_t)origMaskBytes[1] << 8);
+        uint16_t bit = (uint16_t)(1u << srcLA);
+        if ((origMask & bit) == 0) {
+            uint16_t newMask = origMask | bit;
+            uint8_t newMaskBytes[2] = { (uint8_t)(newMask & 0xFF), (uint8_t)((newMask >> 8) & 0xFF) };
+            if (writeFn(dp, 0x0300E, newMaskBytes, 2) == kIOReturnSuccess) {
+                maskModified = YES;
+            }
+        }
+    }
+
+    // 3. Clear stale IRQ flags before transmit (write-1-to-clear at 0x03002)
+    uint8_t clearFlags = 0xF3;
+    writeFn(dp, 0x03002, &clearFlags, 1);
+
+    // 4. Write frame payload to 0x03010..0x0301F (CEC_TX_MESSAGE_BUFFER) & trigger 0x03020 (CEC_TX_MESSAGE_INFO)
+    BOOL txSuccess = NO;
+    if (writeFn(dp, 0x03010, frameBytes, (uint32_t)frame.length) == kIOReturnSuccess) {
+        uint8_t txInfo = ((uint8_t)(frame.length - 1) & 0x0F) | 0x10; // Bit 4 = SEND_MESSAGE
+        if (writeFn(dp, 0x03020, &txInfo, 1) == kIOReturnSuccess) {
+            // Poll up to 120ms for TX completion
+            for (int attempt = 0; attempt < 12; attempt++) {
+                usleep(10000);
+                uint8_t irq = 0;
+                uint8_t curTx = 0;
+                if (readFn(dp, 0x03002, &irq, 1) == kIOReturnSuccess) {
+                    if ((irq & 0x10) != 0) { // CEC_TX_MESSAGE_SENT
+                        txSuccess = YES;
+                        break;
+                    }
+                    if ((irq & 0xE0) != 0) { // Line error / Arbitration lost / Retry timeout
+                        txSuccess = NO;
+                        break;
+                    }
+                }
+                if (readFn(dp, 0x03020, &curTx, 1) == kIOReturnSuccess && (curTx & 0x10) == 0) {
+                    txSuccess = YES;
+                    break;
+                }
+            }
+        }
+    }
+
+    // 5. Cleanup pending IRQ flags & restore original CEC_LOGICAL_ADDRESS_MASK (leaving 0x03001 untouched)
+    if (clearStatus) {
+        writeFn(dp, 0x03002, &clearFlags, 1);
+    }
+    if (maskModified) {
+        writeFn(dp, 0x0300E, origMaskBytes, 2);
+    }
+
+    CFRelease(dp);
+    return txSuccess;
+}
+
 #pragma mark - Native CGVirtualDisplay
 
 + (BOOL)isVirtualDisplaySupported {
@@ -1352,7 +1673,7 @@ typedef struct {
     }
 }
 
-#pragma mark - macOS TCC Permissions & Native SkyLight Appearance
+#pragma mark - macOS TCC Permissions, Elevated SkyLight HyperSpace & Native Appearance
 
 + (BOOL)isAccessibilityTrusted:(BOOL)promptUser {
     if (promptUser) {
@@ -1360,6 +1681,19 @@ typedef struct {
         return AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts) != 0;
     }
     return AXIsProcessTrusted() != 0;
+}
+
++ (BOOL)resetAccessibilityTCCForCurrentBundle {
+    NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier] ?: @"com.leonsuv.BestDisplay";
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/tccutil"];
+    task.arguments = @[@"reset", @"Accessibility", bundleID];
+    NSError *err = nil;
+    if (![task launchAndReturnError:&err]) {
+        return NO;
+    }
+    [task waitUntilExit];
+    return task.terminationStatus == 0;
 }
 
 + (BOOL)hasScreenRecordingPermission {
@@ -1380,6 +1714,48 @@ typedef void (*SLSSetAppearanceThemeLegacyFn)(bool);
             fn(dark ? true : false);
             return YES;
         }
+    }
+    return NO;
+}
+
++ (BOOL)attachWindowNumber:(NSInteger)windowNumber toElevatedSkyLightSpace:(BOOL)elevated {
+    if (windowNumber <= 0) return NO;
+    void *h = BDSkyLightHandle();
+    if (!h) return NO;
+
+    SLSMainConnectionIDFn cidFn = (SLSMainConnectionIDFn)dlsym(h, "SLSMainConnectionID");
+    SLSSpaceCreateFn createFn = (SLSSpaceCreateFn)dlsym(h, "SLSSpaceCreate");
+    SLSSpaceSetAbsoluteLevelFn levelFn = (SLSSpaceSetAbsoluteLevelFn)dlsym(h, "SLSSpaceSetAbsoluteLevel");
+    SLSShowSpacesFn showFn = (SLSShowSpacesFn)dlsym(h, "SLSShowSpaces");
+    SLSAddWindowsToSpacesFn addFn = (SLSAddWindowsToSpacesFn)dlsym(h, "SLSAddWindowsToSpaces");
+    SLSRemoveWindowsFromSpacesFn removeFn = (SLSRemoveWindowsFromSpacesFn)dlsym(h, "SLSRemoveWindowsFromSpaces");
+
+    if (!cidFn || !createFn || !levelFn || !showFn || !addFn) return NO;
+
+    static uint64_t sElevatedSpaceID = 0;
+    uint32_t cid = cidFn();
+    if (cid == 0) return NO;
+
+    if (elevated) {
+        if (sElevatedSpaceID == 0) {
+            sElevatedSpaceID = createFn(cid, 1, NULL);
+            if (sElevatedSpaceID != 0) {
+                int *lockLevelSym = (int *)dlsym(h, "kSLSSpaceAbsoluteLevelNotificationCenterAtScreenLock");
+                int targetLevel = lockLevelSym ? *lockLevelSym : 400;
+                levelFn(cid, sElevatedSpaceID, targetLevel);
+                NSArray *spaces = @[ @(sElevatedSpaceID) ];
+                showFn(cid, (__bridge CFArrayRef)spaces);
+            }
+        }
+        if (sElevatedSpaceID != 0) {
+            NSArray *wins = @[ @(windowNumber) ];
+            NSArray *spaces = @[ @(sElevatedSpaceID) ];
+            return addFn(cid, (__bridge CFArrayRef)wins, (__bridge CFArrayRef)spaces) == kCGErrorSuccess;
+        }
+    } else if (sElevatedSpaceID != 0 && removeFn) {
+        NSArray *wins = @[ @(windowNumber) ];
+        NSArray *spaces = @[ @(sElevatedSpaceID) ];
+        return removeFn(cid, (__bridge CFArrayRef)wins, (__bridge CFArrayRef)spaces) == kCGErrorSuccess;
     }
     return NO;
 }

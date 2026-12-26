@@ -254,9 +254,231 @@ public enum Cube3DLUTParser {
     }
 }
 
-// MARK: - Complete 35+ CoreImage Real-Time Shader Filter Pipeline
+// MARK: - Complete 35+ CoreImage Real-Time Shader Filter Pipeline (Desktop CABackdropLayer + Stream/PiP)
 
 public enum ShaderFilterPipeline {
+    /// Builds an ordered array of standalone `CIFilter` objects ready for direct `WindowServer` compositing on `CABackdropLayer.filters`.
+    /// Works directly on the live macOS desktop with SIP enabled and zero Screen Recording permission!
+    public static func buildBackdropCIFilters(
+        values: ImageAdjustmentValues,
+        loadedLUT: Loaded3DLUTCube? = nil,
+        softwareDimFactor: Double = 1.0,
+        applyLUTStageInBackdrop: Bool = false
+    ) -> [CIFilter] {
+        if values.isSuspended { return [] }
+        var chain: [CIFilter] = []
+        let eps = 0.001
+
+        // Optional 1D LUT fallback stage when hardware CGSetDisplayTransferByTable is disabled by user
+        if applyLUTStageInBackdrop {
+            if softwareDimFactor < 0.998 || abs(values.gain) > eps,
+               let expF = CIFilter(name: "CIExposureAdjust") {
+                expF.setDefaults()
+                let dimEV = log2(max(0.02, softwareDimFactor))
+                expF.setValue(values.gain + dimEV, forKey: kCIInputEVKey)
+                chain.append(expF)
+            }
+            if abs(values.gamma) > eps, let gamF = CIFilter(name: "CIGammaAdjust") {
+                gamF.setDefaults()
+                gamF.setValue(max(0.2, min(4.5, pow(2.0, -values.gamma))), forKey: "inputPower")
+                chain.append(gamF)
+            }
+            if abs(values.temperature) > eps, let tempF = CIFilter(name: "CITemperatureAndTint") {
+                tempF.setDefaults()
+                let kelvin = values.temperature < 0
+                    ? (6500.0 + values.temperature * 3800.0)
+                    : (6500.0 + values.temperature * 5000.0)
+                tempF.setValue(CIVector(x: 6500, y: 0), forKey: "inputNeutral")
+                tempF.setValue(CIVector(x: CGFloat(kelvin), y: 0), forKey: "inputTargetNeutral")
+                chain.append(tempF)
+            }
+            if values.quantization > 0.01, let postF = CIFilter(name: "CIColorPosterize") {
+                postF.setDefaults()
+                let levels = max(2.0, round(64.0 - values.quantization * 62.0))
+                postF.setValue(levels, forKey: "inputLevels")
+                chain.append(postF)
+            }
+            if values.invertColors, let invF = CIFilter(name: "CIColorInvert") {
+                invF.setDefaults()
+                chain.append(invF)
+            }
+        }
+
+        // 1. 3D-LUT (.cube) live desktop grading via CIColorCubeWithColorSpace
+        if let lut = loadedLUT,
+           let cubeFilter = CIFilter(name: "CIColorCubeWithColorSpace") {
+            cubeFilter.setDefaults()
+            cubeFilter.setValue(lut.dimension, forKey: "inputCubeDimension")
+            cubeFilter.setValue(lut.cubeDataRGBAFloat32, forKey: "inputCubeData")
+            cubeFilter.setValue(CGColorSpace(name: CGColorSpace.sRGB), forKey: "inputColorSpace")
+            chain.append(cubeFilter)
+        }
+
+        // 2. Highlights & Shadows
+        if abs(values.highlights - 1.0) > eps || abs(values.shadows) > eps,
+           let f = CIFilter(name: "CIHighlightShadowAdjust") {
+            f.setDefaults()
+            f.setValue(values.highlights, forKey: "inputHighlightAmount")
+            f.setValue(values.shadows, forKey: "inputShadowAmount")
+            chain.append(f)
+        }
+
+        // 3. Saturation & Contrast
+        let needContrastInBackdrop = applyLUTStageInBackdrop && abs(values.contrast) > eps
+        if abs(values.saturation) > eps || needContrastInBackdrop,
+           let f = CIFilter(name: "CIColorControls") {
+            f.setDefaults()
+            f.setValue(max(0.0, 1.0 + values.saturation), forKey: kCIInputSaturationKey)
+            f.setValue(needContrastInBackdrop ? pow(2.2, values.contrast) : 1.0, forKey: kCIInputContrastKey)
+            f.setValue(0.0, forKey: kCIInputBrightnessKey)
+            chain.append(f)
+        }
+
+        // 4. Vibrance, Hue & Sepia
+        if abs(values.vibrance) > eps, let f = CIFilter(name: "CIVibrance") {
+            f.setDefaults()
+            f.setValue(values.vibrance, forKey: "inputAmount")
+            chain.append(f)
+        }
+        if abs(values.hue) > eps, let f = CIFilter(name: "CIHueAdjust") {
+            f.setDefaults()
+            f.setValue(values.hue * .pi, forKey: kCIInputAngleKey)
+            chain.append(f)
+        }
+        if values.sepia > eps, let f = CIFilter(name: "CISepiaTone") {
+            f.setDefaults()
+            f.setValue(values.sepia, forKey: kCIInputIntensityKey)
+            chain.append(f)
+        }
+
+        // 5. 2D Spatial Stylize & Halftone Shaders
+        if values.vignette > eps, let f = CIFilter(name: "CIVignette") {
+            f.setDefaults()
+            f.setValue(values.vignette * 2.0, forKey: kCIInputIntensityKey)
+            f.setValue(1.2, forKey: kCIInputRadiusKey)
+            chain.append(f)
+        }
+        if values.pixellate > eps, let f = CIFilter(name: "CIPixellate") {
+            f.setDefaults()
+            f.setValue(1.0 + values.pixellate * 48.0, forKey: kCIInputScaleKey)
+            chain.append(f)
+        }
+        if values.crystallize > eps, let f = CIFilter(name: "CICrystallize") {
+            f.setDefaults()
+            f.setValue(1.0 + values.crystallize * 45.0, forKey: kCIInputRadiusKey)
+            chain.append(f)
+        }
+        if values.hexPixellate > eps, let f = CIFilter(name: "CIHexagonalPixellate") {
+            f.setDefaults()
+            f.setValue(1.0 + values.hexPixellate * 42.0, forKey: kCIInputScaleKey)
+            chain.append(f)
+        }
+        if values.pointillize > eps, let f = CIFilter(name: "CIPointillize") {
+            f.setDefaults()
+            f.setValue(1.0 + values.pointillize * 36.0, forKey: kCIInputRadiusKey)
+            chain.append(f)
+        }
+        if values.edges > eps, let f = CIFilter(name: "CIEdges") {
+            f.setDefaults()
+            f.setValue(values.edges * 8.0, forKey: kCIInputIntensityKey)
+            chain.append(f)
+        }
+        if values.edgeWork > eps, let f = CIFilter(name: "CIEdgeWork") {
+            f.setDefaults()
+            f.setValue(0.5 + values.edgeWork * 6.0, forKey: kCIInputRadiusKey)
+            chain.append(f)
+        }
+        if values.cmykHalftone > eps, let f = CIFilter(name: "CICMYKHalftone") {
+            f.setDefaults()
+            f.setValue(2.0 + values.cmykHalftone * 24.0, forKey: kCIInputWidthKey)
+            chain.append(f)
+        }
+        if values.dotScreen > eps, let f = CIFilter(name: "CIDotScreen") {
+            f.setDefaults()
+            f.setValue(2.0 + values.dotScreen * 24.0, forKey: kCIInputWidthKey)
+            chain.append(f)
+        }
+        if values.hatchedScreen > eps, let f = CIFilter(name: "CIHatchedScreen") {
+            f.setDefaults()
+            f.setValue(2.0 + values.hatchedScreen * 24.0, forKey: kCIInputWidthKey)
+            chain.append(f)
+        }
+        if values.lineScreen > eps, let f = CIFilter(name: "CILineScreen") {
+            f.setDefaults()
+            f.setValue(2.0 + values.lineScreen * 20.0, forKey: kCIInputWidthKey)
+            chain.append(f)
+        }
+
+        // 6. 2D Blur, Sharpen & Optical Shaders
+        if values.noiseReduction > eps, let f = CIFilter(name: "CINoiseReduction") {
+            f.setDefaults()
+            f.setValue(values.noiseReduction * 0.1, forKey: "inputNoiseLevel")
+            f.setValue(0.4, forKey: kCIInputSharpnessKey)
+            chain.append(f)
+        }
+        if values.gaussianBlur > eps, let f = CIFilter(name: "CIGaussianBlur") {
+            f.setDefaults()
+            f.setValue(values.gaussianBlur * 25.0, forKey: kCIInputRadiusKey)
+            chain.append(f)
+        }
+        if values.motionBlur > eps, let f = CIFilter(name: "CIMotionBlur") {
+            f.setDefaults()
+            f.setValue(values.motionBlur * 25.0, forKey: kCIInputRadiusKey)
+            chain.append(f)
+        }
+        if values.unsharpMask > eps, let f = CIFilter(name: "CIUnsharpMask") {
+            f.setDefaults()
+            f.setValue(values.unsharpMask * 2.0, forKey: kCIInputIntensityKey)
+            f.setValue(2.5, forKey: kCIInputRadiusKey)
+            chain.append(f)
+        }
+        if values.sharpen > eps, let f = CIFilter(name: "CISharpenLuminance") {
+            f.setDefaults()
+            f.setValue(values.sharpen * 1.8, forKey: kCIInputSharpnessKey)
+            chain.append(f)
+        }
+        if values.bloom > eps, let f = CIFilter(name: "CIBloom") {
+            f.setDefaults()
+            f.setValue(values.bloom * 1.5, forKey: kCIInputIntensityKey)
+            f.setValue(10.0, forKey: kCIInputRadiusKey)
+            chain.append(f)
+        }
+        if values.gloom > eps, let f = CIFilter(name: "CIGloom") {
+            f.setDefaults()
+            f.setValue(values.gloom * 1.5, forKey: kCIInputIntensityKey)
+            f.setValue(10.0, forKey: kCIInputRadiusKey)
+            chain.append(f)
+        }
+
+        // 7. Special Effect Shaders
+        if values.monochrome, let f = CIFilter(name: "CIColorMonochrome") {
+            f.setDefaults()
+            f.setValue(CIColor(red: 0.75, green: 0.75, blue: 0.75), forKey: kCIInputColorKey)
+            f.setValue(1.0, forKey: kCIInputIntensityKey)
+            chain.append(f)
+        }
+        if values.thermalVision, let f = CIFilter(name: "CIFalseColor") {
+            f.setDefaults()
+            f.setValue(CIColor(red: 0.08, green: 0.0, blue: 0.45), forKey: "inputColor0")
+            f.setValue(CIColor(red: 1.0, green: 0.88, blue: 0.12), forKey: "inputColor1")
+            chain.append(f)
+        }
+        if values.xRay, let f = CIFilter(name: "CIXRay") {
+            f.setDefaults()
+            chain.append(f)
+        }
+        if values.medianFilter, let f = CIFilter(name: "CIMedianFilter") {
+            f.setDefaults()
+            chain.append(f)
+        }
+        if values.comicEffect, let f = CIFilter(name: "CIComicEffect") {
+            f.setDefaults()
+            chain.append(f)
+        }
+
+        return chain
+    }
+
     public static func apply(
         to input: CIImage,
         values: ImageAdjustmentValues,

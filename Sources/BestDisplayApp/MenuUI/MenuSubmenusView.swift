@@ -423,7 +423,7 @@ public struct MenuStreamSubmenu: View {
         if cfg.streams.isEmpty { cfg.streams = [DisplayStreamConfig()] }
         mutate(&cfg.streams[0])
         store.state.perDisplay[disp.key] = cfg
-        store.onSyncPiPAndStreamWindows?()
+        store.applyVisualPipeline(for: disp)
         store.saveState()
     }
 }
@@ -507,7 +507,7 @@ public struct MenuPiPSubmenu: View {
         if cfg.pipConfigs.isEmpty { cfg.pipConfigs = [PiPWindowConfig()] }
         mutate(&cfg.pipConfigs[0])
         store.state.perDisplay[disp.key] = cfg
-        store.onSyncPiPAndStreamWindows?()
+        store.applyVisualPipeline(for: disp)
         store.saveState()
     }
 }
@@ -720,20 +720,28 @@ public struct MenuImageAdjustmentsSubmenu: View {
         lut: Bool = false,
         color: Color = BDTheme.accent
     ) -> some View {
+        let q = searchFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = q.isEmpty
+            || title.localizedCaseInsensitiveContains(q)
+            || BDLoc.tr(title).localizedCaseInsensitiveContains(q)
         let cur = store.settingsBinding(for: disp.key).adjustments[keyPath: keyPath]
-        return SmartSliderRow(
-            title: title,
-            icon: icon,
-            value: Binding(
-                get: { cur },
-                set: { val in mutateAdj { $0[keyPath: keyPath] = val } }
-            ),
-            in: range,
-            neutralValue: neutral,
-            valueLabel: "\(Int(((cur - neutral) * 100).rounded()))%",
-            isLUTBacked: lut,
-            accentColor: color
-        )
+        return Group {
+            if matches {
+                SmartSliderRow(
+                    title: title,
+                    icon: icon,
+                    value: Binding(
+                        get: { cur },
+                        set: { val in mutateAdj { $0[keyPath: keyPath] = val } }
+                    ),
+                    in: range,
+                    neutralValue: neutral,
+                    valueLabel: "\(Int(((cur - neutral) * 100).rounded()))%",
+                    isLUTBacked: lut,
+                    accentColor: color
+                )
+            }
+        }
     }
 
     private func mutateAdj(_ fn: (inout ImageAdjustmentValues) -> Void) {
@@ -741,6 +749,7 @@ public struct MenuImageAdjustmentsSubmenu: View {
         fn(&cfg.adjustments)
         store.state.perDisplay[disp.key] = cfg
         store.applyVisualPipeline(for: disp)
+        store.syncGroupImageAdjustments(from: disp.key)
         store.saveState()
     }
 }

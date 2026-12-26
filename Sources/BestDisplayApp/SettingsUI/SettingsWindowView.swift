@@ -776,9 +776,67 @@ public struct DisplaysSettingsDetailPane: View {
                         ), icon: "wifi")
                         BespokeTextInput("Wake-on-LAN MAC", text: Binding(
                             get: { ep.macAddress },
-                            set: { v in var c = ep; c.macAddress = v; store.state.perDisplay[disp.key]?.deviceControl.endpoints[nk] = c; store.saveState() }
+                            set: { v in var c = ep; c.hostIP = ep.hostIP; c.macAddress = v; store.state.perDisplay[disp.key]?.deviceControl.endpoints[nk] = c; store.saveState() }
                         ), icon: "power", width: 175)
                     }
+                }
+
+                if cfg.deviceControl.enabledControllers.contains(.hdmiCEC) {
+                    let cecEp = cfg.deviceControl.endpoints[.hdmiCEC] ?? SmartControllerEndpoint(kind: .hdmiCEC)
+                    let report = DeviceControllerDispatcher.shared.probeHDMICEC(for: disp.displayID)
+                    let isAudioDest = cecEp.hostIP.lowercased() == "audio"
+                    let manageTunnel = cecEp.authKey == "manageTunnel"
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "av.remote.fill")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(accent)
+                            Text(verbatim: "Apple Silicon HDMI-CEC (DisplayPort AUX DPCD 0x03000)")
+                                .font(.system(size: 12.5, weight: .bold))
+                                .foregroundStyle(.white)
+                            Spacer()
+                            BadgePill(report.cecTunnelCapable ? "DPCD CEC Ready" : "DPCD Standby", color: report.cecTunnelCapable ? .green : .secondary)
+                        }
+                        Text(verbatim: report.statusSummary)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.62))
+
+                        HStack(spacing: 10) {
+                            BespokeSegmentedPills(
+                                options: [
+                                    (false, "TV (0x0)", "tv"),
+                                    (true, "AVR / Soundbar (0x5)", "hifireceiver")
+                                ],
+                                selection: Binding(
+                                    get: { isAudioDest },
+                                    set: { wantAudio in
+                                        var c = cecEp
+                                        c.hostIP = wantAudio ? "audio" : "tv"
+                                        store.state.perDisplay[disp.key]?.deviceControl.endpoints[.hdmiCEC] = c
+                                        store.saveState()
+                                    }
+                                ),
+                                accent: accent
+                            )
+                            QuickTogglePill(title: "Tunnel Status (0x03001)", icon: "bolt.horizontal.fill", isActive: manageTunnel, activeColor: accent) {
+                                var c = cecEp
+                                c.authKey = manageTunnel ? "" : "manageTunnel"
+                                store.state.perDisplay[disp.key]?.deviceControl.endpoints[.hdmiCEC] = c
+                                store.saveState()
+                            }
+                            Spacer()
+                            BespokeButton("Wake / Input", icon: "bolt.fill", style: .glass, compact: true) {
+                                DeviceControllerDispatcher.shared.sendHDMICECPower(on: true, switchActiveSource: true, destinationLA: isAudioDest ? 0x05 : 0x00, manageTunnel: manageTunnel, for: disp.displayID)
+                            }
+                            BespokeButton("Standby", icon: "moon.zzz.fill", style: .glass, compact: true) {
+                                DeviceControllerDispatcher.shared.sendHDMICECPower(on: false, destinationLA: isAudioDest ? 0x05 : 0x00, manageTunnel: manageTunnel, for: disp.displayID)
+                            }
+                        }
+                    }
+                    .padding(12)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.035)))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
                 }
             }
         }

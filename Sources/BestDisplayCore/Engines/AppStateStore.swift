@@ -438,6 +438,35 @@ public final class AppStateStore: ObservableObject, IntegrationTargetDelegate {
             && cfg.softwareVideoAdjustmentsEnabled
             && cfg.lutAdjustmentsEnabled
             && (!customICCActive || state.global.allowColorTableWithCustomICCProfile)
+        let hasActiveSelfStream = cfg.streams.contains { $0.isRunning && $0.selfStreamWithVideoFilter }
+        let hasAnyLocalCapture = isVideoFilterWindowVisible
+            || cfg.streams.contains(where: \.isRunning)
+            || cfg.pipConfigs.contains(where: \.isRunning)
+        let excludeFromCaptures = cfg.preventOverlaysInScreenshots
+            || state.global.hideOverlaysDuringScreenshots
+            || hasAnyLocalCapture
+        let active3DLUT = loaded3DLUT(for: cfg.active3DLUTID)
+
+        // 2b. Full-Desktop Live 2D Spatial Shaders & .cube 3D-LUT via WindowServer CABackdropLayer
+        // Automatically steps aside when Self-Stream is actively rendering filters on this display so filters never double-apply!
+        let backdropFilters: [CIFilter]
+        if cfg.softwareVideoAdjustmentsEnabled && cfg.compositorFilterLayerEnabled && !hasActiveSelfStream {
+            backdropFilters = ShaderFilterPipeline.buildBackdropCIFilters(
+                values: cfg.adjustments,
+                loadedLUT: active3DLUT,
+                softwareDimFactor: swDimFactor,
+                applyLUTStageInBackdrop: !canUseLUT
+            )
+        } else {
+            backdropFilters = []
+        }
+        ScreenOverlayManager.shared.updateDesktopBackdropShaders(
+            for: disp.displayID,
+            filters: backdropFilters,
+            reduceGPUBitDepth: cfg.limitCompositorGPULoad,
+            elevatedPriority: cfg.elevatedOverlayPriority,
+            excludeFromScreenshots: excludeFromCaptures
+        )
 
         if canUseLUT {
             let tables = HardwareLUTEngine.computeTransferTables(
@@ -457,31 +486,55 @@ public final class AppStateStore: ObservableObject, IntegrationTargetDelegate {
                 overlayDarknessAlpha: 0.0,
                 xdrBoostFactor: xdrFactor,
                 elevatedPriority: cfg.elevatedOverlayPriority,
-                excludeFromScreenshots: cfg.preventOverlaysInScreenshots || state.global.hideOverlaysDuringScreenshots
+                excludeFromScreenshots: excludeFromCaptures
             )
         } else if cfg.softwareVideoAdjustmentsEnabled && cfg.compositorFilterLayerEnabled {
-            // Compositor Overlay fallback when LUT is disabled
-            let darkness = max(0.0, 1.0 - swDimFactor)
+            // Compositor Overlay fallback when 1D LUT is disabled (avoid double dimming if backdrop CIExposureAdjust is active)
+            let darkness = backdropFilters.isEmpty ? max(0.0, 1.0 - swDimFactor) : 0.0
             let xdrFactor = (cfg.xdrBoostEnabled && b > 1.01) ? b : 1.0
             ScreenOverlayManager.shared.updateDimmingAndXDROverlay(
                 for: disp.displayID,
                 overlayDarknessAlpha: darkness,
                 xdrBoostFactor: xdrFactor,
                 elevatedPriority: cfg.elevatedOverlayPriority,
-                excludeFromScreenshots: cfg.preventOverlaysInScreenshots || state.global.hideOverlaysDuringScreenshots
+                excludeFromScreenshots: excludeFromCaptures
+            )
+        } else {
+            ScreenOverlayManager.shared.updateDimmingAndXDROverlay(
+                for: disp.displayID,
+                overlayDarknessAlpha: 0.0,
+                xdrBoostFactor: 1.0,
+                elevatedPriority: cfg.elevatedOverlayPriority,
+                excludeFromScreenshots: excludeFromCaptures
             )
         }
 
-        // 3. Rounded Screen Corners & Notch Blackout
+        // 3. Rounded Screen Corners, Notch Blackout & Hardware Underscan
+        if cfg.forceEnableUnderscanSlider {
+            _ = BDSystemBridge.setDisplayUnderscan(disp.displayID, amount: Float(cfg.adjustments.underscan))
+        }
         ScreenOverlayManager.shared.updateRoundedCorners(
             for: disp.displayID,
             topRadiusPercent: cfg.topCornerRadiusPercent,
             bottomRadiusPercent: cfg.bottomCornerRadiusPercent,
-            excludeFromScreenshots: cfg.preventOverlaysInScreenshots
+            excludeFromScreenshots: excludeFromCaptures
         )
         ScreenOverlayManager.shared.updateNotchBlackout(for: disp.displayID, hideNotch: cfg.hideNotchBlackout)
 
         onSyncPiPAndStreamWindows?()
+    }
+
+    public func syncGroupImageAdjustments(from sourceKey: String) {
+        guard let srcCfg = state.perDisplay[sourceKey] else { return }
+        for grp in state.groups where grp.isActive && grp.syncImageAdjustments && grp.memberDisplayKeys.contains(sourceKey) {
+            for peerKey in grp.memberDisplayKeys where peerKey != sourceKey {
+                state.perDisplay[peerKey]?.adjustments = srcCfg.adjustments
+                state.perDisplay[peerKey]?.active3DLUTID = srcCfg.active3DLUTID
+                if let peerDisp = displays.first(where: { $0.key == peerKey }) {
+                    applyVisualPipeline(for: peerDisp)
+                }
+            }
+        }
     }
 
     // MARK: - Resolution, HiDPI, Rotation, HDR, Color Mode, Dithering & Mirroring
@@ -685,8 +738,18 @@ public final class AppStateStore: ObservableObject, IntegrationTargetDelegate {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
             self?.refreshPermissions()
+        }
+    }
+
+    /// Resets any stale ad-hoc CDHash entry in macOS TCC (`tccutil reset Accessibility com.leonsuv.BestDisplay`)
+    /// and immediately re-triggers the Accessibility / Device Control registration for the running signed binary.
+    public func repairAndRequestAccessibilityPermission() {
+        _ = BDSystemBridge.resetAccessibilityTCCForCurrentBundle()
+        ConsoleLogStore.shared.log(.info, subsystem: "Permissions", "Reset stale TCC Accessibility hash and re-requesting trust for current signature")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            self?.requestAccessibilityPermission()
         }
     }
 
@@ -931,6 +994,7 @@ public final class AppStateStore: ObservableObject, IntegrationTargetDelegate {
         colorPresentationMode = .standard
         for disp in displays {
             state.perDisplay[disp.key]?.adjustments.resetAll()
+            state.perDisplay[disp.key]?.active3DLUTID = nil
             state.perDisplay[disp.key]?.combinedBrightness = 1.0
             state.perDisplay[disp.key]?.xdrBoostEnabled = false
             state.perDisplay[disp.key]?.topCornerRadiusPercent = 0
@@ -1045,7 +1109,7 @@ public final class AppStateStore: ObservableObject, IntegrationTargetDelegate {
             state.perDisplay[d.key] = cfg
             if state.global.showBrightnessVolumeMuteOSD && cfg.deviceControl.showVolumeOSDOnKeyboardControl {
                 NotchAndGlassOSDPresenter.shared.present(
-                    OSDPayload(sfSymbol: "speaker.wave.2.fill", title: "Lautstärke", deviceName: displayTitle(for: d), normalizedValue: next, valueText: "\(Int((next * 100).rounded()))%", targetDisplayID: d.displayID),
+                    OSDPayload(sfSymbol: "speaker.wave.2.fill", title: BDLoc.tr("Lautstärke"), deviceName: displayTitle(for: d), normalizedValue: next, valueText: "\(Int((next * 100).rounded()))%", targetDisplayID: d.displayID),
                     settings: state.global
                 )
             }
@@ -1056,7 +1120,7 @@ public final class AppStateStore: ObservableObject, IntegrationTargetDelegate {
             let muted = DeviceControllerDispatcher.shared.toggleAudioMute(for: d.displayID, config: &cfg.deviceControl)
             state.perDisplay[d.key] = cfg
             NotchAndGlassOSDPresenter.shared.present(
-                OSDPayload(sfSymbol: muted ? "speaker.slash.fill" : "speaker.wave.2.fill", title: muted ? "Stummgeschaltet" : "Ton aktiv", deviceName: displayTitle(for: d), targetDisplayID: d.displayID),
+                OSDPayload(sfSymbol: muted ? "speaker.slash.fill" : "speaker.wave.2.fill", title: BDLoc.tr(muted ? "Stummgeschaltet" : "Ton aktiv"), deviceName: displayTitle(for: d), targetDisplayID: d.displayID),
                 settings: state.global
             )
             saveState()
@@ -1089,7 +1153,7 @@ public final class AppStateStore: ObservableObject, IntegrationTargetDelegate {
             let next = min(1.0, max(0.0, cur + (action == .keyboardBacklightUp ? 0.0625 : -0.0625)))
             _ = BDSystemBridge.setKeyboardBacklightBrightness(Float(next))
             NotchAndGlassOSDPresenter.shared.present(
-                OSDPayload(sfSymbol: "light.max", title: "Tastaturbeleuchtung", normalizedValue: next, valueText: "\(Int((next * 100).rounded()))%"),
+                OSDPayload(sfSymbol: "light.max", title: BDLoc.tr("Tastaturbeleuchtung"), normalizedValue: next, valueText: "\(Int((next * 100).rounded()))%"),
                 settings: state.global
             )
         case .showAppMenu: onShowMenuRequested?()

@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Free, 100% open-source native macOS display manager — MIT-licensed alternative to BetterDisplay, Lunar &amp; SwitchResX for Apple Silicon (M1–M4) &amp; Intel Macs.</strong><br>
-  True 2x HiDPI Retina Scaling · Apple Silicon DDC/CI Hardware Brightness &amp; Volume (<code>IOAVService</code> I2C) · Combined Sub-Zero Dimming &amp; XDR Upscaling · Zero-Driver <code>CGVirtualDisplay</code> Screens up to 16K · <code>.cube</code> 3D-LUTs &amp; 35+ GPU Shaders · ScreenCaptureKit PiP &amp; Streaming · Dynamic-Island Notch OSD · CLI, HTTP REST &amp; 14-Tool AI MCP Server.
+  True 2x HiDPI Retina Scaling · Apple Silicon DDC/CI (<code>IOAVService</code> I2C) &amp; Native Hardware HDMI-CEC (<code>IODPDevice</code> DPCD AUX) · Combined Sub-Zero Dimming &amp; XDR Upscaling · Zero-Driver <code>CGVirtualDisplay</code> Screens up to 16K · Live Full-Desktop <code>.cube</code> 3D-LUTs &amp; 35+ <code>WindowServer</code> Shaders · ScreenCaptureKit PiP &amp; Streaming · Dynamic-Island Notch OSD · CLI, HTTP REST &amp; 14-Tool AI MCP Server.
 </p>
 
 <p align="center">
@@ -98,9 +98,9 @@ Designed to feel faster and cleaner than native macOS Control Center — switch 
 ## Features
 
 - **True 2x HiDPI Scaling & Apple Silicon Anti-Crop Guard:** Unlock crisp Retina 2x backing resolutions (`scale-resolutions`) on QHD/1440p, Ultrawide, and 4K external monitors, flexible aspect-ratio scaling steps, custom resolution staging, and automatic **Built-in Apple Silicon Anti-Crop Protection** (prevents `overrideNativeResolution` from cropping built-in Liquid Retina panels on macOS reboot).
-- **Apple Silicon & Intel Hardware Control (`DDC/CI` + Smart TV + Audio):** Direct I2C VCP control via `IOAVService` (brightness `0x10`, contrast `0x12`, volume `0x62`, mute `0x8D`, power `0xD6`, input source `0x60`), plus network controllers for **LG webOS, Samsung Tizen, Philips JointSpace, Yamaha MusicCast AVRs**, Wake-on-LAN, coupled CoreAudio output routing, and virtual IR remote window.
-- **Combined Brightness, Nits Calibration & PWM Flicker Floor:** Seamlessly fuses hardware backlight/DDC control with 1024-entry GPU LUT / compositor sub-zero dimming below minimum hardware brightness, real `cd/m²` Nits readout, configurable **PWM flicker-free hardware brightness floor**, and XDR/EDR headroom boost.
-- **1024-Entry Hardware LUT, `.cube` 3D-LUTs & 35+ Real-Time Shaders:** Zero-overhead 1024-entry RGB transfer tables (contrast, gamma, gain, per-channel RGB, color temperature, quantization, hardware invert), UTF-8 `.cube` 3D-LUT import (`2³` to `128³`), 35+ CoreImage/Metal optical & halftone shaders, `ColorSync` ICC profile switcher, GPU dithering & uniformity toggles, and built-in calibration test patterns.
+- **Apple Silicon & Intel Hardware Control (`DDC/CI` + Native DPCD `HDMI-CEC` + Smart TV + Audio):** Direct I2C VCP control via `IOAVService` (brightness `0x10`, contrast `0x12`, volume `0x62`, mute `0x8D`, power `0xD6`, input source `0x60`), **native Apple Silicon hardware HDMI-CEC over DisplayPort AUX DPCD tunneling (`IODPDevice` `0x03000..0x03031`)** for compatible M3/M4 HDMI ports & DP-to-HDMI protocol converters (TV/AVR standby, wake, CEA-861 `<Active Source>` input routing, volume/mute, D-Pad), plus LAN controllers for **LG webOS, Samsung Tizen, Philips JointSpace, Yamaha MusicCast AVRs**, Wake-on-LAN, and coupled CoreAudio output routing.
+- **Combined Brightness, Nits Calibration & PWM Flicker Floor:** Seamlessly fuses hardware backlight/DDC control with 1024-entry GPU LUT / compositor sub-zero dimming below minimum hardware brightness, real `cd/m²` Nits readout, configurable **PWM flicker-free hardware brightness floor**, and Metal `extendedLinearSRGB` `rgba16Float` XDR/EDR headroom boost.
+- **Live Full-Desktop 2D Spatial Shaders, `.cube` 3D-LUTs & 1024-Entry Hardware LUT (SIP-Compatible):** Applies 1024-entry RGB hardware transfer tables at 0% GPU cost **and** composites all 25+ 2D spatial/optical shaders (Gaussian/motion blur, halftone, pixellate, comic, thermal, sharpen, bloom) plus UTF-8 `.cube` 3D-LUTs (`CIColorCubeWithColorSpace`, `2³` to `128³`) **directly across the live macOS desktop** via `WindowServer` `CABackdropLayer` + elevated SkyLight spaces — **with SIP enabled and zero Screen Recording permission required**.
 - **Instant Virtual Displays (`CGVirtualDisplay`) & Open-Clamshell:** Create zero-kext in-memory virtual displays up to **16K × 16K (8K HiDPI)** with **16 aspect-ratio presets** (16:9, 16:10, 21:9, 32:9, 1:1, 3:2, iPad Sidecar ratios, or custom aspect), display coupling, Open-Clamshell built-in disconnect, and startup fail-safe reconnection.
 - **60–120 FPS `ScreenCaptureKit` PiP & Display Streaming:** Low-latency Metal (`MTKView`) Picture-in-Picture windows and full-screen display streams for headless Macs, virtual screens, ultrawide partitioning, and Sidecar workflows.
 - **Dynamic-Island Notch OSD & 85+ Global Hotkeys:** Fluid Notch-expanding HUD or translucent glass OSD pill, 64-step / 1-step fine modifier math (`⇧`, `⌃`, `⌃⌘`, `⇧⌘`, `⇧⌥`), physical PPI multi-monitor scale matching, and 85+ bindable Carbon hotkeys across 16 categories.
@@ -117,10 +117,10 @@ Many macOS users search for an **open-source BetterDisplay alternative**, a **fr
 |---|---|---|
 | **License & Pricing** | **100% Free & Open Source (MIT)** | Paid Pro license / trial expiration or partial feature set |
 | **Custom 2x HiDPI Scaled Resolutions** | Included (with Apple Silicon Anti-Crop Guard) | Often gated behind commercial license or complex UI |
-| **Apple Silicon DDC/CI (`IOAVService`)** | Included (Brightness, Contrast, Volume, Input, Power) | Varies by tool |
+| **Apple Silicon DDC/CI + Native DPCD HDMI-CEC** | Included (`IOAVService` I2C + `IODPDevice` `0x03000` CEC Tunnel) | Varies by tool / commercial-only |
 | **Zero-Driver `CGVirtualDisplay` (up to 16K)** | Included (16 presets + display coupling) | Often commercial-only or missing |
 | **Combined Nits + Sub-Zero + PWM Floor** | Included (with live MacBook Lux & Lid Angle sensors) | Partial |
-| **`.cube` 3D-LUTs & 35+ GPU Shaders** | Included | Rare |
+| **Live Full-Desktop `.cube` 3D-LUTs & 2D Shaders** | Included (`WindowServer` `CABackdropLayer`, SIP-enabled) | Rare / commercial-only |
 | **ScreenCaptureKit PiP & Display Streaming** | Included | Commercial-only or missing |
 | **CLI + HTTP REST + 14-Tool AI MCP Server** | Included (`stdio` & HTTP JSON-RPC 2.0) | Partial or commercial-only |
 | **Telemetry / License Activation Servers** | **None (100% offline & local)** | Online activation / update checks |
@@ -187,10 +187,10 @@ Requires **macOS 15+** and **Swift 6.0+** (Xcode 16+ or macOS Command Line Tools
 git clone https://github.com/leonsuv/BestDisplay.git
 cd BestDisplay
 
-# Run the 31-assertion hardware bridge, EDID, 3D-LUT, Override & MCP test suite
+# Run the 48-assertion hardware bridge, EDID, HDMI-CEC DPCD, CABackdropLayer 3D-LUT/Shader, Override & MCP test suite
 swift run BestDisplayTests
 
-# Build Release binaries, generate BestDisplay.icns, bundle 39 .lproj localizations & sign dist/BestDisplay.app
+# Build Release binaries, generate BestDisplay.icns, bundle 39 .lproj localizations & sign with persistent local cert
 ./scripts/bundle_app.sh
 ```
 

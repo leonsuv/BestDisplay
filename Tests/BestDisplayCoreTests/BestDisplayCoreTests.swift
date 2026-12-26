@@ -1,5 +1,6 @@
 import Foundation
 import CoreImage
+import QuartzCore
 import BestDisplayCore
 import CDisplayBridge
 
@@ -180,7 +181,53 @@ struct BestDisplayTestRunner {
         }
         expect(translatedLangCount == 38, "All 38 non-German .lproj bundles translated sample UI key (\(translatedLangCount)/38)")
         expect(BDLoc.translate("4 SZENEN", language: "en") == "4 SCENES", "Dynamic badge pattern translation (4 SCENES)")
-        print("  [PASS] 8/8 Calibrated ICC Synthesis & All 39 Language Bundles Verified")
+        print("  [PASS] 8/9 Calibrated ICC Synthesis & All 39 Language Bundles Verified")
+
+        // 9. Full-Desktop CABackdropLayer 2D Spatial Shader Chain & Apple Silicon DPCD AUX HDMI-CEC Verification
+        var desktopFX = ImageAdjustmentValues()
+        desktopFX.gaussianBlur = 0.35
+        desktopFX.pixellate = 0.25
+        desktopFX.cmykHalftone = 0.20
+        desktopFX.thermalVision = true
+        desktopFX.comicEffect = true
+        let backdropChain = ShaderFilterPipeline.buildBackdropCIFilters(values: desktopFX, loadedLUT: cube)
+        let filterNames = Set(backdropChain.map(\.name))
+        expect(filterNames.contains("CIColorCubeWithColorSpace"), "Desktop backdrop chain includes .cube 3D-LUT")
+        expect(filterNames.contains("CIGaussianBlur"), "Desktop backdrop chain includes 2D CIGaussianBlur")
+        expect(filterNames.contains("CIPixellate"), "Desktop backdrop chain includes 2D CIPixellate")
+        expect(filterNames.contains("CICMYKHalftone"), "Desktop backdrop chain includes 2D CICMYKHalftone")
+        expect(filterNames.contains("CIFalseColor"), "Desktop backdrop chain includes thermal CIFalseColor")
+        expect(filterNames.contains("CIComicEffect"), "Desktop backdrop chain includes 2D CIComicEffect")
+
+        let backdropCls = NSClassFromString("CABackdropLayer") as? CALayer.Type
+        expect(backdropCls != nil, "QuartzCore CABackdropLayer runtime class available")
+        if let cls = backdropCls {
+            let bdLayer = cls.init()
+            bdLayer.setValue(true, forKey: "windowServerAware")
+            bdLayer.filters = backdropChain
+            expect((bdLayer.filters?.count ?? 0) == backdropChain.count, "CABackdropLayer accepts full [CIFilter] desktop shader chain")
+        }
+
+        // CEA-861 EDID HDMI VSDB Physical Address Extraction (2.1.0.0 -> 0x2100)
+        var ceaEdid = bytes + [UInt8](repeating: 0, count: 128)
+        ceaEdid[126] = 1
+        ceaEdid[128] = 0x02 // CEA-861 tag
+        ceaEdid[129] = 0x03 // rev 3
+        ceaEdid[130] = 12   // DTD offset
+        // VSDB tag = 3 (0x60) | length 7 = 0x67, IEEE OUI 0x000C03 (03 0C 00), Physical Address 2.1.0.0 (0x21, 0x00)
+        ceaEdid[132] = 0x67
+        ceaEdid[133] = 0x03; ceaEdid[134] = 0x0C; ceaEdid[135] = 0x00
+        ceaEdid[136] = 0x21; ceaEdid[137] = 0x00
+        let extractedPhys = BDSystemBridge.hdmiPhysicalAddress(fromEDID: Data(ceaEdid))
+        expect(extractedPhys == 0x2100, "Extracted HDMI VSDB physical address 2.1.0.0 (0x2100)")
+
+        expect(DeviceControllerDispatcher.HDMICECFrameBuilder.imageViewOnFrame() == Data([0x40, 0x04]), "CEC <Image View On> frame [0x40, 0x04]")
+        expect(DeviceControllerDispatcher.HDMICECFrameBuilder.standbyFrame() == Data([0x40, 0x36]), "CEC <Standby> frame [0x40, 0x36]")
+        expect(DeviceControllerDispatcher.HDMICECFrameBuilder.activeSourceFrame(physicalAddress: extractedPhys) == Data([0x4F, 0x82, 0x21, 0x00]), "CEC <Active Source> broadcast frame [0x4F, 0x82, 0x21, 0x00]")
+        expect(DeviceControllerDispatcher.HDMICECFrameBuilder.userControlPressedFrame(uiCommand: 0x41, destination: 0x05) == Data([0x45, 0x44, 0x41]), "CEC <User Control Pressed: Volume Up> to AVR 0x5")
+        let cecProbe = DeviceControllerDispatcher.shared.probeHDMICEC(for: CGMainDisplayID())
+        expect(!cecProbe.physicalAddressString.isEmpty && !cecProbe.statusSummary.isEmpty, "Live DPCD HDMI-CEC probe executed safely (\(cecProbe.statusSummary))")
+        print("  [PASS] 9/9 Full-Desktop CABackdropLayer Shaders/3D-LUT & Apple Silicon DPCD HDMI-CEC Verified")
 
         print("==> Result: \(passed) assertions passed, \(failed) failed.")
         if failed > 0 {

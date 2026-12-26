@@ -386,10 +386,14 @@ public struct MenuPopoverView: View {
         }
 
         // 2. 1-Click Workspace Scenes Bar (Modern BestDisplay Workflow Upgrade!)
-        if quickSearchText.isEmpty {
+        let matchingScenes = store.state.scenes.filter { sc in
+            let q = quickSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            return q.isEmpty || sc.name.localizedCaseInsensitiveContains(q) || BDLoc.tr(sc.name).localizedCaseInsensitiveContains(q)
+        }
+        if !matchingScenes.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    ForEach(store.state.scenes) { scene in
+                    ForEach(matchingScenes) { scene in
                         Button {
                             store.activateScene(scene)
                         } label: {
@@ -718,7 +722,24 @@ public struct MenuPopoverView: View {
         badge: String? = nil,
         @ViewBuilder content: @escaping () -> SubContent
     ) -> some View {
-        let matchesSearch = !quickSearchText.isEmpty && title.localizedCaseInsensitiveContains(quickSearchText)
+        let q = quickSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matchesSearch: Bool = {
+            guard !q.isEmpty else { return false }
+            if title.localizedCaseInsensitiveContains(q) || BDLoc.tr(title).localizedCaseInsensitiveContains(q) {
+                return true
+            }
+            if id == .displayMode, let d = store.activeDisplay {
+                return d.modes.contains { $0.resolutionLabel.localizedCaseInsensitiveContains(q) || (q.lowercased() == "hidpi" && $0.isHiDPI) }
+            }
+            if id == .colorProfile, let d = store.activeDisplay {
+                return d.iccProfiles.contains { $0.name.localizedCaseInsensitiveContains(q) }
+            }
+            if id == .imageAdjustments {
+                let shaderKeywords = ["contrast", "gamma", "gain", "temp", "saturat", "vibran", "hue", "sepia", "blur", "sharpen", "halftone", "pixel", "comic", "thermal", "xray", "x-ray", "lut", "vignette", "bloom", "monochrome", "invert", "kontrast", "schärfe", "wärme", "röntgen"]
+                return shaderKeywords.contains { $0.localizedCaseInsensitiveContains(q) || q.localizedCaseInsensitiveContains($0) }
+            }
+            return false
+        }()
         if isVisible(key) || matchesSearch {
             let isOpen = (openSubmenu == id) || matchesSearch
             VStack(spacing: 0) {
