@@ -255,9 +255,28 @@ static void *BDIOMobileFBHandle(void) {
     void *h = BDDisplayServicesHandle();
     if (!h) return NO;
     DSSetBrightnessFn fn = (DSSetBrightnessFn)dlsym(h, "DisplayServicesSetBrightness");
+    DSGetBrightnessFn getFn = (DSGetBrightnessFn)dlsym(h, "DisplayServicesGetBrightness");
     if (!fn) return NO;
+
     float clamped = fmaxf(0.0f, fminf(1.0f, value));
-    return fn(displayID, clamped) == 0;
+    if (clamped <= 0.001f) {
+        return fn(displayID, 0.0f) == 0;
+    }
+
+    // Apple Silicon MacBook panels shut off the LED driver at 0.0 and require >= ~0.17 to wake out of
+    // zero-backlight hysteresis, while staying reliably lit down to ~0.088 once awake.
+    BOOL isBuiltin = CGDisplayIsBuiltin(displayID) != 0;
+    float target = isBuiltin ? fmaxf(0.088f, clamped) : clamped;
+
+    if (isBuiltin && getFn) {
+        float prev = 1.0f;
+        if (getFn(displayID, &prev) == 0 && prev < 0.084f && target < 0.185f) {
+            // Wake the CoreBrightness LED boost converter above hysteresis first, then settle to target
+            fn(displayID, 0.185f);
+            usleep(14000);
+        }
+    }
+    return fn(displayID, target) == 0;
 }
 
 + (BOOL)hasAmbientLightCompensation:(CGDirectDisplayID)displayID {

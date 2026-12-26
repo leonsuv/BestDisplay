@@ -411,41 +411,81 @@ public final class AppStateStore: ObservableObject, IntegrationTargetDelegate {
         saveState()
     }
 
+    // MARK: - Combined Brightness, Nits Calculation, PWM Protection & Hardware/Software LUT Pipeline
+
+    /// Computes monotonically smooth hardware backlight (`hwTarget`) and software sub-zero LUT (`swDimFactor`)
+    /// values while keeping Apple built-in panels above their minimum lit LED floor (`0.088`) for all `b > 0%`
+    /// so `1%..25%` sub-zero dimming never turns pitch black prematurely.
+    public nonisolated static func computeCombinedBrightnessTargets(
+        brightness b: Double,
+        combinedEnabled: Bool,
+        crossoverPercent: Double,
+        pwmFloorPercent: Double,
+        preferHardware: Bool,
+        hasHardwareOrDDC: Bool,
+        isAppleHardwareBacklight: Bool,
+        zeroFloorPercent: Double
+    ) -> (hwTarget: Double, swDimFactor: Double) {
+        if !preferHardware || !hasHardwareOrDDC {
+            return (1.0, min(1.0, max(0.0, b)))
+        }
+
+        // True 0% step (0/64): turn off hardware backlight unless user defined a non-zero software floor
+        if b <= 0.003 {
+            if zeroFloorPercent > 0.05 {
+                let minLit = isAppleHardwareBacklight ? max(0.088, pwmFloorPercent / 100.0) : max(0.0, pwmFloorPercent / 100.0)
+                return (minLit, 0.0)
+            }
+            return (0.0, 0.0)
+        }
+
+        // Minimum physical lit hardware floor so the LED driver never powers off during 1%..25% sub-zero dimming
+        let minLitHW: Double = isAppleHardwareBacklight
+            ? max(0.088, min(0.95, pwmFloorPercent / 100.0))
+            : max(0.01, min(0.95, pwmFloorPercent / 100.0))
+
+        if !combinedEnabled {
+            let clamped = min(1.0, max(0.0, b))
+            let hw = minLitHW + (1.0 - minLitHW) * clamped
+            return (hw, 1.0)
+        }
+
+        let crossover = max(0.02, min(0.90, crossoverPercent / 100.0))
+        if b < crossover {
+            // Sub-zero zone (e.g. 1.5% .. 25%): keep hardware backlight lit at minLitHW and dim smoothly via 1024-entry GPU LUT!
+            // Gentle perceptual curve (exponent 0.82) keeps low steps (6%, 13%, 19%) distinct and readable.
+            let linearFrac = max(0.0, b / crossover)
+            let perceptualSW = max(0.08, pow(linearFrac, 0.82))
+            return (minLitHW, perceptualSW)
+        } else {
+            // Hardware zone (e.g. 25% .. 100%): LUT stays neutral 1.0 while hardware scales smoothly minLitHW .. 1.0
+            let normAbove = (b - crossover) / max(0.01, 1.0 - crossover)
+            let hw = minLitHW + (1.0 - minLitHW) * min(1.0, normAbove)
+            return (hw, 1.0)
+        }
+    }
+
     public func applyVisualPipeline(for disp: RuntimeDisplay) {
         guard let cfg = state.perDisplay[disp.key] else { return }
 
         let b = cfg.combinedBrightness
-        let crossover = cfg.combinedBrightnessEnabled ? max(0.01, cfg.combinedSoftwareDimmingCrossoverPercent / 100.0) : 0.0
-        let pwmFloor = max(0.0, min(0.95, cfg.combinedMinHardwareBrightnessPWMFloorPercent / 100.0))
+        let useAppleHW = disp.supportsHardwareBrightness && cfg.deviceControl.enabledControllers.contains(.appleBrightness)
+        let hasHWOrDDC = useAppleHW || cfg.deviceControl.enabledControllers.contains(.ddcCI)
 
-        var hwTarget: Double = min(1.0, b)
-        var swDimFactor: Double = 1.0
+        let targets = Self.computeCombinedBrightnessTargets(
+            brightness: b,
+            combinedEnabled: cfg.combinedBrightnessEnabled,
+            crossoverPercent: cfg.combinedSoftwareDimmingCrossoverPercent,
+            pwmFloorPercent: cfg.combinedMinHardwareBrightnessPWMFloorPercent,
+            preferHardware: cfg.deviceControl.preferHardwareBrightness,
+            hasHardwareOrDDC: hasHWOrDDC,
+            isAppleHardwareBacklight: useAppleHW,
+            zeroFloorPercent: cfg.redefineZeroSoftwareBrightnessPercent
+        )
+        let hwTarget = targets.hwTarget
+        let swDimFactor = targets.swDimFactor
 
-        if !cfg.deviceControl.preferHardwareBrightness || (!disp.supportsHardwareBrightness && !cfg.deviceControl.enabledControllers.contains(.ddcCI)) {
-            swDimFactor = min(1.0, b)
-            hwTarget = 1.0
-        } else if cfg.combinedBrightnessEnabled {
-            if b < crossover {
-                // Below crossover: hardware sits at minimum (or PWM safe floor) and software dims smoothly down to 0%
-                hwTarget = pwmFloor
-                swDimFactor = max(0.0, b / crossover)
-            } else {
-                let normAbove = (b - crossover) / max(0.01, 1.0 - crossover)
-                hwTarget = pwmFloor + (1.0 - pwmFloor) * min(1.0, normAbove)
-                swDimFactor = 1.0
-            }
-        }
-
-        // 1. Hardware Backlight / DDC
-        if cfg.deviceControl.preferHardwareBrightness {
-            if disp.supportsHardwareBrightness && cfg.deviceControl.enabledControllers.contains(.appleBrightness) {
-                _ = BDSystemBridge.setHardwareBrightness(disp.displayID, value: Float(hwTarget))
-            } else if cfg.deviceControl.enabledControllers.contains(.ddcCI) {
-                _ = DeviceControllerDispatcher.shared.setDDCBrightness(hwTarget, for: disp.displayID)
-            }
-        }
-
-        // 2. Software LUT (Sub-Zero Dimming + Contrast + Gamma + RGB + Temp + Quantize + Invert)
+        // 1. Software LUT & Desktop Shaders FIRST (pre-attenuates framebuffer before waking backlight from 0% so zero bright blip occurs!)
         let customICCActive = disp.activeICCProfilePath != nil && !(disp.activeICCProfilePath?.contains("/System/Library/") ?? true)
         let canUseLUT = state.global.allowColorTableAdjustments
             && cfg.softwareVideoAdjustmentsEnabled
@@ -460,8 +500,7 @@ public final class AppStateStore: ObservableObject, IntegrationTargetDelegate {
             || hasAnyLocalCapture
         let active3DLUT = loaded3DLUT(for: cfg.active3DLUTID)
 
-        // 2b. Full-Desktop Live 2D Spatial Shaders & .cube 3D-LUT via WindowServer CABackdropLayer
-        // Automatically steps aside when Self-Stream is actively rendering filters on this display so filters never double-apply!
+        // 1b. Full-Desktop Live 2D Spatial Shaders & .cube 3D-LUT via WindowServer CABackdropLayer
         let backdropFilters: [CIFilter]
         if cfg.softwareVideoAdjustmentsEnabled && cfg.compositorFilterLayerEnabled && !hasActiveSelfStream {
             backdropFilters = ShaderFilterPipeline.buildBackdropCIFilters(
@@ -502,7 +541,6 @@ public final class AppStateStore: ObservableObject, IntegrationTargetDelegate {
                 excludeFromScreenshots: excludeFromCaptures
             )
         } else if cfg.softwareVideoAdjustmentsEnabled && cfg.compositorFilterLayerEnabled {
-            // Compositor Overlay fallback when 1D LUT is disabled (avoid double dimming if backdrop CIExposureAdjust is active)
             let darkness = backdropFilters.isEmpty ? max(0.0, 1.0 - swDimFactor) : 0.0
             let xdrFactor = (cfg.xdrBoostEnabled && b > 1.01) ? b : 1.0
             ScreenOverlayManager.shared.updateDimmingAndXDROverlay(
@@ -520,6 +558,15 @@ public final class AppStateStore: ObservableObject, IntegrationTargetDelegate {
                 elevatedPriority: cfg.elevatedOverlayPriority,
                 excludeFromScreenshots: excludeFromCaptures
             )
+        }
+
+        // 2. Hardware Backlight / DDC (applied right after LUT so waking from 0% has zero flash and guaranteed wake pulse)
+        if cfg.deviceControl.preferHardwareBrightness {
+            if useAppleHW {
+                _ = BDSystemBridge.setHardwareBrightness(disp.displayID, value: Float(hwTarget))
+            } else if cfg.deviceControl.enabledControllers.contains(.ddcCI) {
+                _ = DeviceControllerDispatcher.shared.setDDCBrightness(hwTarget, for: disp.displayID)
+            }
         }
 
         // 3. Rounded Screen Corners, Notch Blackout & Hardware Underscan

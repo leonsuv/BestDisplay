@@ -125,7 +125,17 @@ struct BestDisplayTestRunner {
         expect(abs(snap100 - 1.0) < 0.0001, "100% neutral HDR detent snap")
         let matchedW = StepControlMath.computePhysicalScaleMatchedWidth(referenceLogicalWidth: 2048, referencePhysicalWidthMM: 290.6, targetPhysicalWidthMM: 600.0)
         expect(matchedW == 4228, "Physical mm UI-scale match")
-        print("  [PASS] 5/7 64/4/1 Step Math, HDR Detent & Physical PPI Scale Matcher")
+
+        // Verify Combined Brightness Curve keeps Apple built-in backlight lit (>= 0.088) across 25%..1.5% sub-zero steps and only hits 0.0 at 0%
+        let t31 = AppStateStore.computeCombinedBrightnessTargets(brightness: 0.3125, combinedEnabled: true, crossoverPercent: 25, pwmFloorPercent: 0, preferHardware: true, hasHardwareOrDDC: true, isAppleHardwareBacklight: true, zeroFloorPercent: 0)
+        let t25 = AppStateStore.computeCombinedBrightnessTargets(brightness: 0.25, combinedEnabled: true, crossoverPercent: 25, pwmFloorPercent: 0, preferHardware: true, hasHardwareOrDDC: true, isAppleHardwareBacklight: true, zeroFloorPercent: 0)
+        let t12 = AppStateStore.computeCombinedBrightnessTargets(brightness: 0.125, combinedEnabled: true, crossoverPercent: 25, pwmFloorPercent: 0, preferHardware: true, hasHardwareOrDDC: true, isAppleHardwareBacklight: true, zeroFloorPercent: 0)
+        let t06 = AppStateStore.computeCombinedBrightnessTargets(brightness: 0.0625, combinedEnabled: true, crossoverPercent: 25, pwmFloorPercent: 0, preferHardware: true, hasHardwareOrDDC: true, isAppleHardwareBacklight: true, zeroFloorPercent: 0)
+        let t00 = AppStateStore.computeCombinedBrightnessTargets(brightness: 0.0, combinedEnabled: true, crossoverPercent: 25, pwmFloorPercent: 0, preferHardware: true, hasHardwareOrDDC: true, isAppleHardwareBacklight: true, zeroFloorPercent: 0)
+        expect(t31.hwTarget > t25.hwTarget && t25.hwTarget >= 0.088, "25% crossover keeps Apple LED backlight lit (>= 0.088)")
+        expect(t12.hwTarget >= 0.088 && t12.swDimFactor < 1.0 && t12.swDimFactor > t06.swDimFactor, "Sub-zero 12.5% and 6.25% dim monotonically via GPU LUT while keeping backlight lit")
+        expect(t00.hwTarget == 0.0 && t00.swDimFactor == 0.0, "True 0% turns off backlight cleanly")
+        print("  [PASS] 5/7 64/4/1 Step Math, Sub-Zero Backlight Floor, HDR Detent & Physical PPI Scale Matcher")
 
         // 6. Virtual Displays (16 Aspect Presets + 16K Unlock) & Live Sensors Bridge
         expect(VirtualScreenAspectPreset.allCases.count == 16, "16 Virtual Screen Aspect Presets")
