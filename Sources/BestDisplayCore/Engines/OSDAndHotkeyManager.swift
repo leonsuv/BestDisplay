@@ -445,7 +445,7 @@ public final class NativeMediaKeyInterceptor {
                 if type == .keyDown {
                     let keyCode = cgEvent.getIntegerValueField(.keyboardEventKeycode)
                     if (keyCode == 107 || keyCode == 113), interceptor.interceptBrightness {
-                        let mods = Self.parseModifiers(cgEvent.flags)
+                        let mods = parseMediaKeyModifiers(cgEvent.flags)
                         let kind: InterceptedMediaKeyKind = (keyCode == 113) ? .brightnessUp : .brightnessDown
                         Task { @MainActor in
                             interceptor.onMediaKey?(kind, mods)
@@ -481,7 +481,7 @@ public final class NativeMediaKeyInterceptor {
 
                     if let kind {
                         if isKeyDown {
-                            let mods = Self.parseModifiers(cgEvent.flags)
+                            let mods = parseMediaKeyModifiers(cgEvent.flags)
                             Task { @MainActor in
                                 interceptor.onMediaKey?(kind, mods)
                             }
@@ -516,20 +516,20 @@ public final class NativeMediaKeyInterceptor {
         runLoopSource = nil
         eventTap = nil
     }
+}
 
-    nonisolated private static func parseModifiers(_ flags: CGEventFlags) -> MediaKeyModifierContext {
-        let shift = flags.contains(.maskShift)
-        let ctrl  = flags.contains(.maskControl)
-        let opt   = flags.contains(.maskAlternate)
-        let cmd   = flags.contains(.maskCommand)
+private func parseMediaKeyModifiers(_ flags: CGEventFlags) -> MediaKeyModifierContext {
+    let shift = flags.contains(.maskShift)
+    let ctrl  = flags.contains(.maskControl)
+    let opt   = flags.contains(.maskAlternate)
+    let cmd   = flags.contains(.maskCommand)
 
-        let isFine = shift && opt
-        return MediaKeyModifierContext(
-            bypassGroupSync: shift && !opt && !cmd,
-            targetBuiltInOnly: ctrl && !cmd,
-            targetExternalOnly: ctrl && cmd,
-            targetOtherDisplays: shift && cmd,
-            isFineStep: isFine
-        )
-    }
+    let isFine = shift && opt
+    return MediaKeyModifierContext(
+        bypassGroupSync: shift && !opt && !cmd,
+        targetBuiltInOnly: ctrl && !cmd,
+        targetExternalOnly: ctrl && cmd,
+        targetOtherDisplays: shift && cmd,
+        isFineStep: isFine
+    )
 }
