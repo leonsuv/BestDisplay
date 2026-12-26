@@ -21,6 +21,18 @@ public final class PiPAndStreamWindowOrchestrator: NSObject, NSWindowDelegate {
     private var pipSessions: [UUID: ActiveSession] = [:]
     private var streamSessions: [UUID: ActiveSession] = [:]
     private var filterMagnifierSession: ActiveSession?
+    public var onManagedWindowsChanged: (() -> Void)?
+
+    public var openUserWindows: [NSWindow] {
+        var wins: [NSWindow] = []
+        for sess in pipSessions.values where sess.window.isVisible || sess.window.isMiniaturized {
+            wins.append(sess.window)
+        }
+        if let filt = filterMagnifierSession, filt.window.isVisible || filt.window.isMiniaturized {
+            wins.append(filt.window)
+        }
+        return wins
+    }
 
     private override init() {
         super.init()
@@ -134,6 +146,7 @@ public final class PiPAndStreamWindowOrchestrator: NSObject, NSWindowDelegate {
                 win.level = .floating
                 win.isMovableByWindowBackground = true
                 win.isReleasedWhenClosed = false
+                win.collectionBehavior = [.managed, .participatesInCycle, .fullScreenAuxiliary]
                 // CRITICAL: Always exclude the Video-Filter window from ScreenCaptureKit at WindowServer level!
                 win.sharingType = .none
                 win.delegate = self
@@ -171,6 +184,7 @@ public final class PiPAndStreamWindowOrchestrator: NSObject, NSWindowDelegate {
             Task { await cap.stop() }
             filterMagnifierSession = nil
         }
+        onManagedWindowsChanged?()
     }
 
     public func windowWillClose(_ notification: Notification) {
@@ -188,6 +202,7 @@ public final class PiPAndStreamWindowOrchestrator: NSObject, NSWindowDelegate {
             if let disp = store.activeDisplay {
                 store.applyVisualPipeline(for: disp)
             }
+            onManagedWindowsChanged?()
             return
         }
 
@@ -203,6 +218,7 @@ public final class PiPAndStreamWindowOrchestrator: NSObject, NSWindowDelegate {
                 }
             }
             store.saveState()
+            onManagedWindowsChanged?()
             return
         }
     }
@@ -220,7 +236,7 @@ public final class PiPAndStreamWindowOrchestrator: NSObject, NSWindowDelegate {
         win.isMovableByWindowBackground = true
         win.isReleasedWhenClosed = false
         win.sharingType = pip.excludePiPWindow ? .none : .readOnly
-        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        win.collectionBehavior = [.canJoinAllSpaces, .participatesInCycle, .fullScreenAuxiliary]
         win.delegate = self
 
         let rv = MetalCIRenderView(frame: NSRect(origin: .zero, size: rect.size))

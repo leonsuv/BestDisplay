@@ -101,6 +101,12 @@ final class BestDisplayAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         store.onSyncPiPAndStreamWindows = { [weak self] in
             guard let self else { return }
             PiPAndStreamWindowOrchestrator.shared.syncWithStore(self.store)
+            self.updateDockPolicy()
+        }
+        PiPAndStreamWindowOrchestrator.shared.onManagedWindowsChanged = { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                self?.updateDockPolicy()
+            }
         }
 
         store.$state
@@ -313,13 +319,16 @@ final class BestDisplayAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         let panel = detachedPanel ?? {
             let p = NSPanel(
                 contentRect: rect,
-                styleMask: [.titled, .closable, .fullSizeContentView, .utilityWindow],
+                styleMask: [.titled, .closable, .fullSizeContentView],
                 backing: .buffered,
                 defer: false
             )
             p.title = "BestDisplay"
             p.titlebarAppearsTransparent = true
             p.isMovableByWindowBackground = true
+            p.hidesOnDeactivate = false
+            p.isReleasedWhenClosed = false
+            p.collectionBehavior = [.managed, .participatesInCycle, .fullScreenAuxiliary]
             p.level = .floating
             p.delegate = self
             detachedPanel = p
@@ -327,11 +336,68 @@ final class BestDisplayAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         }()
         panel.alphaValue = CGFloat(max(0.2, min(1.0, store.state.global.detachedMenuAlphaPercent / 100.0)))
         panel.contentView = NSHostingView(rootView: makeMenuRootView())
-        panel.makeKeyAndOrderFront(nil)
         store.isDetachedMenuVisible = true
+        presentAndActivateUserWindow(panel)
     }
 
     // MARK: - Settings, Console, Remote & Calibration Windows
+
+    private var allUserFacingWindows: [NSWindow] {
+        let primary: [NSWindow?] = [
+            settingsWindow,
+            permissionsWindow,
+            consoleWindow,
+            testSuiteWindow,
+            remoteWindow,
+            detachedPanel
+        ]
+        return primary.compactMap { $0 } + PiPAndStreamWindowOrchestrator.shared.openUserWindows
+    }
+
+    private func presentAndActivateUserWindow(_ win: NSWindow) {
+        updateDockPolicy(forceWindowOpen: true)
+        if win.isMiniaturized {
+            win.deminiaturize(nil)
+        }
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        // Re-assert activation on next runloop turn after macOS finishes .accessory -> .regular PSN promotion for Cmd+Tab
+        DispatchQueue.main.async {
+            win.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        // When user switches back to BestDisplay via Command+Tab, surface all open windows cleanly!
+        let activeWins = allUserFacingWindows.filter { $0.isVisible || $0.isMiniaturized }
+        guard !activeWins.isEmpty else { return }
+        if activeWins.allSatisfy(\.isMiniaturized), let first = activeWins.first {
+            first.deminiaturize(nil)
+        }
+        for w in activeWins where w.isVisible {
+            w.orderFrontRegardless()
+        }
+        if let keyCandidate = [settingsWindow, permissionsWindow, consoleWindow, testSuiteWindow, detachedPanel, remoteWindow]
+            .compactMap({ $0 })
+            .first(where: { $0.isVisible }) ?? activeWins.first(where: { $0.isVisible }) {
+            keyCandidate.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        let activeWins = allUserFacingWindows.filter { $0.isVisible || $0.isMiniaturized }
+        if activeWins.isEmpty {
+            openSettingsWindow()
+        } else {
+            for w in activeWins {
+                if w.isMiniaturized { w.deminiaturize(nil) }
+                w.makeKeyAndOrderFront(nil)
+            }
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        return true
+    }
 
     func openSettingsWindow(initialTab: SettingsSectionTab = .displays) {
         if let win = settingsWindow {
@@ -343,9 +409,7 @@ final class BestDisplayAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                     onOpenConsole: { [weak self] in self?.openConsoleWindow() }
                 )
             )
-            updateDockPolicy(forceSettingsOpen: true)
-            win.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            presentAndActivateUserWindow(win)
             return
         }
         let view = SettingsWindowView(
@@ -366,20 +430,18 @@ final class BestDisplayAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         win.appearance = NSAppearance(named: .darkAqua)
         win.backgroundColor = NSColor(calibratedRed: 0.055, green: 0.062, blue: 0.084, alpha: 1.0)
         win.minSize = NSSize(width: 960, height: 640)
+        win.collectionBehavior = [.managed, .participatesInCycle, .fullScreenAuxiliary]
         win.center()
         win.contentView = NSHostingView(rootView: view)
         win.delegate = self
         win.isReleasedWhenClosed = false
         settingsWindow = win
-        updateDockPolicy(forceSettingsOpen: true)
-        win.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        presentAndActivateUserWindow(win)
     }
 
     func openConsoleWindow() {
         if let win = consoleWindow {
-            win.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            presentAndActivateUserWindow(win)
             return
         }
         let win = NSWindow(
@@ -389,27 +451,31 @@ final class BestDisplayAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             defer: false
         )
         win.title = "BestDisplay Konsole"
+        win.collectionBehavior = [.managed, .participatesInCycle, .fullScreenAuxiliary]
         win.center()
         win.contentView = NSHostingView(rootView: LiveConsoleWindowView())
+        win.delegate = self
         win.isReleasedWhenClosed = false
         consoleWindow = win
-        win.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        presentAndActivateUserWindow(win)
     }
 
     private func syncRemoteWindow(visible: Bool) {
         if !visible {
             remoteWindow?.orderOut(nil)
+            updateDockPolicy()
             return
         }
         let win = remoteWindow ?? {
             let w = NSPanel(
-                contentRect: NSRect(x: 200, y: 260, width: 260, height: 390),
-                styleMask: [.titled, .closable, .utilityWindow],
+                contentRect: NSRect(x: 200, y: 260, width: 268, height: 390),
+                styleMask: [.titled, .closable],
                 backing: .buffered,
                 defer: false
             )
-            w.title = "Fernbedienung"
+            w.title = BDLoc.tr("Smart-TV & AVR Fernbedienung")
+            w.hidesOnDeactivate = false
+            w.collectionBehavior = [.managed, .participatesInCycle, .fullScreenAuxiliary]
             w.level = .floating
             w.isReleasedWhenClosed = false
             w.delegate = self
@@ -417,12 +483,13 @@ final class BestDisplayAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             return w
         }()
         win.contentView = NSHostingView(rootView: VirtualRemoteView(store: store))
-        win.makeKeyAndOrderFront(nil)
+        presentAndActivateUserWindow(win)
     }
 
     private func syncTestSuiteWindow(visible: Bool) {
         if !visible {
             testSuiteWindow?.orderOut(nil)
+            updateDockPolicy()
             return
         }
         let win = testSuiteWindow ?? {
@@ -432,7 +499,8 @@ final class BestDisplayAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 backing: .buffered,
                 defer: false
             )
-            w.title = "BestDisplay Testbilder & Kalibrierung"
+            w.title = BDLoc.tr("BestDisplay Display-Test & Kalibrierungs-Suite")
+            w.collectionBehavior = [.managed, .participatesInCycle, .fullScreenAuxiliary]
             w.center()
             w.isReleasedWhenClosed = false
             w.delegate = self
@@ -440,20 +508,20 @@ final class BestDisplayAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             return w
         }()
         win.contentView = NSHostingView(rootView: CalibrationTestSuiteView())
-        win.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        presentAndActivateUserWindow(win)
     }
 
     private func syncPermissionsWindow(visible: Bool) {
         if !visible {
             permissionsWindow?.orderOut(nil)
+            updateDockPolicy()
             return
         }
         popover.performClose(nil)
         let win = permissionsWindow ?? {
             let w = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 560, height: 340),
-                styleMask: [.titled, .closable, .fullSizeContentView],
+                contentRect: NSRect(x: 0, y: 0, width: 580, height: 350),
+                styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
                 backing: .buffered,
                 defer: false
             )
@@ -462,6 +530,7 @@ final class BestDisplayAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             w.titlebarAppearsTransparent = true
             w.appearance = NSAppearance(named: .darkAqua)
             w.backgroundColor = NSColor(calibratedRed: 0.055, green: 0.062, blue: 0.084, alpha: 1.0)
+            w.collectionBehavior = [.managed, .participatesInCycle, .fullScreenAuxiliary]
             w.center()
             w.isReleasedWhenClosed = false
             w.delegate = self
@@ -476,8 +545,7 @@ final class BestDisplayAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 }
             )
         )
-        win.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        presentAndActivateUserWindow(win)
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -490,22 +558,38 @@ final class BestDisplayAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             store.isCalibrationTestSuiteVisible = false
         } else if win === permissionsWindow {
             store.isPermissionsOnboardingVisible = false
-        } else if win === settingsWindow {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-                self?.updateDockPolicy(forceSettingsOpen: false)
-            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            self?.updateDockPolicy()
         }
     }
 
-    private func updateDockPolicy(forceSettingsOpen: Bool? = nil) {
-        let settingsOpen = forceSettingsOpen ?? (settingsWindow?.isVisible ?? false)
+    func windowDidMiniaturize(_ notification: Notification) {
+        updateDockPolicy(forceWindowOpen: true)
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        updateDockPolicy(forceWindowOpen: true)
+    }
+
+    private func updateDockPolicy(forceWindowOpen: Bool = false) {
+        let anyUserWindowOpen = forceWindowOpen || allUserFacingWindows.contains { $0.isVisible || $0.isMiniaturized }
+        let wantRegular: Bool
         switch store.state.global.dockVisibility {
         case .always:
-            NSApp.setActivationPolicy(.regular)
+            wantRegular = true
         case .never:
-            NSApp.setActivationPolicy(.accessory)
+            wantRegular = false
         case .whenSettingsOpen:
-            NSApp.setActivationPolicy(settingsOpen ? .regular : .accessory)
+            wantRegular = anyUserWindowOpen
+        }
+
+        let targetPolicy: NSApplication.ActivationPolicy = wantRegular ? .regular : .accessory
+        if NSApp.activationPolicy() != targetPolicy {
+            NSApp.setActivationPolicy(targetPolicy)
+            if wantRegular {
+                NSApp.applicationIconImage = NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
+            }
         }
     }
 }
