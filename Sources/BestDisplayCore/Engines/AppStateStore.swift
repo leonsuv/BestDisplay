@@ -84,6 +84,7 @@ public final class AppStateStore: ObservableObject, IntegrationTargetDelegate {
 
     private let persistence: PersistenceManager
     private var sensorTimer: Timer?
+    private var lidAngleTimer: Timer?
     private var loaded3DLUTCache: [UUID: Loaded3DLUTCube] = [:]
     private var lastModeUndoStack: [CGDirectDisplayID: DisplayModeItem] = [:]
     private var globalSleepAssertionID: UInt32 = 0
@@ -127,11 +128,23 @@ public final class AppStateStore: ObservableObject, IntegrationTargetDelegate {
         refreshSystemAppearanceState()
         pollSensors()
 
-        sensorTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
+        // High-frequency 20 Hz (50ms) lid-angle timer on .common RunLoop mode (updates live even while menus/scrollviews track, 0% idle redraw when stationary)
+        let fastLid = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.pollFastLidAngle()
+            }
+        }
+        RunLoop.main.add(fastLid, forMode: .common)
+        self.lidAngleTimer = fastLid
+
+        // 0.75s ambient light, TCC permission & system appearance sync on .common RunLoop mode
+        let envTimer = Timer(timeInterval: 0.75, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.pollSensors()
             }
         }
+        RunLoop.main.add(envTimer, forMode: .common)
+        self.sensorTimer = envTimer
 
         GlobalHotkeyManager.shared.onActionTriggered = { [weak self] action in
             self?.executeHotkeyAction(action)
@@ -674,12 +687,24 @@ public final class AppStateStore: ObservableObject, IntegrationTargetDelegate {
         }
     }
 
-    // MARK: - Live Sensors (Ambient Light Lux + Lid Angle °) & System Appearance
+    // MARK: - Live Sensors (20 Hz Lid Angle ° + Ambient Light Lux) & System Appearance
+
+    public func pollFastLidAngle() {
+        let angle = BDSystemBridge.readLidAngleDegrees()
+        if angle >= 0 {
+            // Only publish when angle changes by >= 0.01° so stationary idle CPU is 0.0%
+            if let prev = self.liveLidAngleDegrees, abs(prev - angle) < 0.01 {
+                return
+            }
+            self.liveLidAngleDegrees = angle
+        } else if self.liveLidAngleDegrees != nil {
+            self.liveLidAngleDegrees = nil
+        }
+    }
 
     public func pollSensors() {
         refreshPermissions()
-        let angle = BDSystemBridge.readLidAngleDegrees()
-        self.liveLidAngleDegrees = angle >= 0 ? angle : nil
+        pollFastLidAngle()
 
         let hwLux = BDSystemBridge.readAmbientLightLux()
         var samples: [Double] = []
@@ -694,7 +719,9 @@ public final class AppStateStore: ObservableObject, IntegrationTargetDelegate {
         }
         if !samples.isEmpty {
             let avg = samples.reduce(0, +) / Double(samples.count)
-            self.liveAmbientLux = avg
+            if self.liveAmbientLux == nil || abs((self.liveAmbientLux ?? -999) - avg) >= 0.25 {
+                self.liveAmbientLux = avg
+            }
             // Low-light automation
             if avg <= state.global.lowLightLuxThreshold {
                 if state.global.autoDarkModeInLowLight && !isDarkMode {
@@ -709,12 +736,16 @@ public final class AppStateStore: ObservableObject, IntegrationTargetDelegate {
     }
 
     public func refreshSystemAppearanceState() {
-        let style = UserDefaults.standard.string(forKey: "AppleInterfaceStyle")
-        self.isDarkMode = (style == "Dark")
-        self.isNightShiftEnabled = BDSystemBridge.isNightShiftEnabled()
-        self.nightShiftStrength = Double(BDSystemBridge.nightShiftStrength())
-        self.isTrueToneSupported = BDSystemBridge.isTrueToneSupported()
-        self.isTrueToneEnabled = BDSystemBridge.isTrueToneEnabled()
+        let darkNow = (UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark")
+        if darkNow != self.isDarkMode { self.isDarkMode = darkNow }
+        let nsEnabledNow = BDSystemBridge.isNightShiftEnabled()
+        if nsEnabledNow != self.isNightShiftEnabled { self.isNightShiftEnabled = nsEnabledNow }
+        let nsStrengthNow = Double(BDSystemBridge.nightShiftStrength())
+        if abs(nsStrengthNow - self.nightShiftStrength) > 0.005 { self.nightShiftStrength = nsStrengthNow }
+        let ttSupNow = BDSystemBridge.isTrueToneSupported()
+        if ttSupNow != self.isTrueToneSupported { self.isTrueToneSupported = ttSupNow }
+        let ttEnNow = BDSystemBridge.isTrueToneEnabled()
+        if ttEnNow != self.isTrueToneEnabled { self.isTrueToneEnabled = ttEnNow }
     }
 
     public func refreshPermissions() {

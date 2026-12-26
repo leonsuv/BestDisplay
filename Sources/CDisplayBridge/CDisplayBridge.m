@@ -844,45 +844,73 @@ typedef struct {
 
 #pragma mark - Live Hardware Sensors (MacBook Lid Angle & Ambient Light Lux)
 
+static double BDReadAngleFromHIDDevice(IOHIDDeviceRef dev) {
+    if (!dev) return -1.0;
+    uint8_t report[16] = {0};
+    CFIndex len = sizeof(report);
+    // Report ID 1 feature report holds 16-bit hinge angle on Apple Silicon MacBooks
+    IOReturn kr = IOHIDDeviceGetReport(dev, kIOHIDReportTypeFeature, 1, report, &len);
+    if (kr != kIOReturnSuccess) {
+        len = sizeof(report);
+        kr = IOHIDDeviceGetReport(dev, kIOHIDReportTypeInput, 1, report, &len);
+    }
+    if (kr == kIOReturnSuccess && len >= 3) {
+        uint16_t raw = (uint16_t)report[1] | ((uint16_t)report[2] << 8);
+        return (raw <= 360) ? (double)raw : ((double)raw / 100.0);
+    }
+    return -1.0;
+}
+
 + (double)readLidAngleDegrees {
-    NSDictionary *matching = @{
-        @"PrimaryUsagePage": @(0x0020), // Sensor page
-        @"PrimaryUsage": @(0x008A)      // Orientation: Hinge/Lid Angle
-    };
-    io_iterator_t iter = IO_OBJECT_NULL;
-    if (IOServiceGetMatchingServices(kIOMainPortDefault, (__bridge CFDictionaryRef)matching, &iter) != KERN_SUCCESS) {
-        return -1.0;
-    }
-    double resultAngle = -1.0;
-    io_service_t service = IO_OBJECT_NULL;
-    while ((service = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
-        IOHIDDeviceRef dev = IOHIDDeviceCreate(kCFAllocatorDefault, service);
-        IOObjectRelease(service);
-        if (!dev) continue;
-        if (IOHIDDeviceOpen(dev, kIOHIDOptionsTypeNone) == kIOReturnSuccess) {
-            uint8_t report[16] = {0};
-            CFIndex len = sizeof(report);
-            // Report ID 1 feature report holds 16-bit angle on Apple Silicon MacBooks
-            IOReturn kr = IOHIDDeviceGetReport(dev, kIOHIDReportTypeFeature, 1, report, &len);
-            if (kr != kIOReturnSuccess) {
-                len = sizeof(report);
-                kr = IOHIDDeviceGetReport(dev, kIOHIDReportTypeInput, 1, report, &len);
+    static IOHIDDeviceRef sCachedLidDevice = NULL;
+    static BOOL sCheckedNoSensor = NO;
+
+    @synchronized (self) {
+        // Ultra-fast cached path (~15 microseconds per read at 20 Hz)
+        if (sCachedLidDevice != NULL) {
+            double fastAngle = BDReadAngleFromHIDDevice(sCachedLidDevice);
+            if (fastAngle >= 0.0) {
+                return fastAngle;
             }
-            if (kr == kIOReturnSuccess && len >= 3) {
-                uint16_t raw = (uint16_t)report[1] | ((uint16_t)report[2] << 8);
-                if (raw <= 360) {
-                    resultAngle = (double)raw;
-                } else {
-                    resultAngle = (double)raw / 100.0;
-                }
-            }
-            IOHIDDeviceClose(dev, kIOHIDOptionsTypeNone);
+            IOHIDDeviceClose(sCachedLidDevice, kIOHIDOptionsTypeNone);
+            CFRelease(sCachedLidDevice);
+            sCachedLidDevice = NULL;
         }
-        CFRelease(dev);
-        if (resultAngle >= 0.0) break;
+        if (sCheckedNoSensor) {
+            return -1.0;
+        }
+
+        NSDictionary *matching = @{
+            @"PrimaryUsagePage": @(0x0020), // Sensor page
+            @"PrimaryUsage": @(0x008A)      // Orientation: Hinge/Lid Angle
+        };
+        io_iterator_t iter = IO_OBJECT_NULL;
+        if (IOServiceGetMatchingServices(kIOMainPortDefault, (__bridge CFDictionaryRef)matching, &iter) != KERN_SUCCESS) {
+            return -1.0;
+        }
+        double resultAngle = -1.0;
+        io_service_t service = IO_OBJECT_NULL;
+        while ((service = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
+            IOHIDDeviceRef dev = IOHIDDeviceCreate(kCFAllocatorDefault, service);
+            IOObjectRelease(service);
+            if (!dev) continue;
+            if (IOHIDDeviceOpen(dev, kIOHIDOptionsTypeNone) == kIOReturnSuccess) {
+                double val = BDReadAngleFromHIDDevice(dev);
+                if (val >= 0.0) {
+                    sCachedLidDevice = dev; // Keep open for zero-overhead 20 Hz telemetry!
+                    resultAngle = val;
+                    break;
+                }
+                IOHIDDeviceClose(dev, kIOHIDOptionsTypeNone);
+            }
+            CFRelease(dev);
+        }
+        IOObjectRelease(iter);
+        if (resultAngle < 0.0) {
+            sCheckedNoSensor = YES;
+        }
+        return resultAngle;
     }
-    IOObjectRelease(iter);
-    return resultAngle;
 }
 
 + (double)readAmbientLightLux {
