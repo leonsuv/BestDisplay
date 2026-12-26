@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import CoreGraphics
 import QuartzCore
+import Metal
 import CDisplayBridge
 
 // MARK: - Native CGVirtualDisplay Manager (All 16 Aspect Presets + Display Coupling + Custom up to 16K)
@@ -236,12 +237,42 @@ public final class ScreenOverlayManager {
         let hostView = NSView(frame: NSRect(origin: .zero, size: frame.size))
         hostView.wantsLayer = true
         if xdrBoostFactor > 1.01 {
+            // Render a real extendedLinearSRGB rgba16Float HDR drawable > 1.0 with multiply compositing
+            // so macOS WindowServer engages mini-LED / Liquid Retina XDR extended dynamic range headroom.
             let edrLayer = CAMetalLayer()
+            let mtlDevice = MTLCreateSystemDefaultDevice()
+            edrLayer.device = mtlDevice
             edrLayer.frame = hostView.bounds
+            edrLayer.drawableSize = CGSize(width: 16, height: 16)
             edrLayer.wantsExtendedDynamicRangeContent = true
             edrLayer.pixelFormat = .rgba16Float
+            edrLayer.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)
             edrLayer.isOpaque = false
+            edrLayer.framebufferOnly = false
+            edrLayer.compositingFilter = "multiplyBlendMode"
             hostView.layer = edrLayer
+
+            if let dev = mtlDevice,
+               let queue = dev.makeCommandQueue(),
+               let drawable = edrLayer.nextDrawable(),
+               let cmd = queue.makeCommandBuffer() {
+                let linearBoost = min(16.0, max(1.0, pow(xdrBoostFactor, 2.2)))
+                let rpd = MTLRenderPassDescriptor()
+                rpd.colorAttachments[0].texture = drawable.texture
+                rpd.colorAttachments[0].loadAction = .clear
+                rpd.colorAttachments[0].storeAction = .store
+                rpd.colorAttachments[0].clearColor = MTLClearColor(
+                    red: linearBoost,
+                    green: linearBoost,
+                    blue: linearBoost,
+                    alpha: 1.0
+                )
+                if let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) {
+                    enc.endEncoding()
+                }
+                cmd.present(drawable)
+                cmd.commit()
+            }
         } else {
             hostView.layer?.backgroundColor = NSColor(calibratedWhite: 0.0, alpha: CGFloat(min(0.96, overlayDarknessAlpha))).cgColor
         }

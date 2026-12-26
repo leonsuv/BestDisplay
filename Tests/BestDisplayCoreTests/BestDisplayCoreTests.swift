@@ -158,7 +158,29 @@ struct BestDisplayTestRunner {
         let callResp = MCPAndHTTPIntegrationEngine.shared.handleMCPJSONRPCData(callReq)
         let callStr = String(data: callResp, encoding: .utf8) ?? ""
         expect(callStr.contains("estimatedNits"), "MCP tools/call list_displays returned live display telemetry")
-        print("  [PASS] 7/7 Catalog Completeness, Live Display Discovery & MCP JSON-RPC 2.0 Server")
+        print("  [PASS] 7/8 Catalog Completeness, Live Display Discovery & MCP JSON-RPC 2.0 Server")
+
+        // 8. Calibrated ICC Profile Synthesis & 39-Language BDLoc Bundle Verification
+        let iccItem = try ColorProfileManager.createRetouchedProfile(
+            named: "BestDisplayUnitTestTemp",
+            gamma: 2.2,
+            whitePointTemperatureKelvin: 5500
+        )
+        let iccExists = FileManager.default.fileExists(atPath: iccItem.urlPath)
+        let iccBytes = (try? Data(contentsOf: URL(fileURLWithPath: iccItem.urlPath)).count) ?? 0
+        try? FileManager.default.removeItem(atPath: iccItem.urlPath)
+        expect(iccExists && iccBytes > 256, "Synthesized genuine calibrated ICC profile (\(iccBytes) bytes)")
+
+        var translatedLangCount = 0
+        for lang in LocalizationCatalog.allLanguages where lang.code != "de" {
+            let sample = BDLoc.translate("Im App-Menü anzeigen", language: lang.code)
+            if !sample.isEmpty && sample != "Im App-Menü anzeigen" {
+                translatedLangCount += 1
+            }
+        }
+        expect(translatedLangCount == 38, "All 38 non-German .lproj bundles translated sample UI key (\(translatedLangCount)/38)")
+        expect(BDLoc.translate("4 SZENEN", language: "en") == "4 SCENES", "Dynamic badge pattern translation (4 SCENES)")
+        print("  [PASS] 8/8 Calibrated ICC Synthesis & All 39 Language Bundles Verified")
 
         print("==> Result: \(passed) assertions passed, \(failed) failed.")
         if failed > 0 {

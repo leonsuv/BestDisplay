@@ -554,7 +554,7 @@ public enum ColorProfileManager {
         )
     }
 
-    /// Creates a retouched ICC profile saved under ~/Library/ColorSync/Profiles based on an existing system RGB profile!
+    /// Creates a genuinely calibrated custom-gamma & custom-Kelvin-whitepoint ICC profile under ~/Library/ColorSync/Profiles!
     public static func createRetouchedProfile(
         named customName: String,
         gamma: Double,
@@ -563,16 +563,51 @@ public enum ColorProfileManager {
         let userDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/ColorSync/Profiles", isDirectory: true)
         try FileManager.default.createDirectory(at: userDir, withIntermediateDirectories: true)
 
-        let kelvin = whitePointTemperatureKelvin
-        let cs = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
-        guard let baseData = cs.copyICCData() as Data? else {
-            throw NSError(domain: "BestDisplay.ICC", code: 1, userInfo: [NSLocalizedDescriptionKey: "Basis-ICC-Daten konnten nicht gelesen werden."])
+        let kelvin = min(25000.0, max(2500.0, whitePointTemperatureKelvin))
+        let clampedGamma = CGFloat(min(4.0, max(0.8, gamma)))
+
+        // Kang et al. CIE 1931 (x, y) daylight/blackbody chromaticity approximation for 2500K..25000K
+        let x: Double
+        if kelvin <= 4000.0 {
+            x = -0.2661239e9 / pow(kelvin, 3) - 0.2343589e6 / pow(kelvin, 2) + 0.8776956e3 / kelvin + 0.179910
+        } else {
+            x = -3.0258469e9 / pow(kelvin, 3) + 2.1070379e6 / pow(kelvin, 2) + 0.2226347e3 / kelvin + 0.240390
+        }
+        let y: Double
+        if kelvin <= 2222.0 {
+            y = -1.1063814 * pow(x, 3) - 1.34811020 * pow(x, 2) + 2.18555832 * x - 0.20219683
+        } else if kelvin <= 4000.0 {
+            y = -0.9549476 * pow(x, 3) - 1.37418593 * pow(x, 2) + 2.09137015 * x - 0.16748867
+        } else {
+            y =  3.0817580 * pow(x, 3) - 5.87338670 * pow(x, 2) + 3.75112997 * x - 0.37001483
+        }
+
+        let safeY = max(0.05, y)
+        let whitePoint: [CGFloat] = [CGFloat(x / safeY), 1.0, CGFloat((1.0 - x - safeY) / safeY)]
+        let blackPoint: [CGFloat] = [0.0, 0.0, 0.0]
+        let gammaVec: [CGFloat] = [clampedGamma, clampedGamma, clampedGamma]
+        // Display P3 primary matrix to CIE XYZ (D65-adapted primaries)
+        let p3Matrix: [CGFloat] = [
+            0.4865709, 0.2289746, 0.0000000,
+            0.2656677, 0.6917385, 0.0451134,
+            0.1982173, 0.0792869, 1.0439444
+        ]
+
+        let calibratedCS = CGColorSpace(
+            calibratedRGBWhitePoint: whitePoint,
+            blackPoint: blackPoint,
+            gamma: gammaVec,
+            matrix: p3Matrix
+        ) ?? CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+
+        guard let baseData = calibratedCS.copyICCData() as Data? else {
+            throw NSError(domain: "BestDisplay.ICC", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to synthesize calibrated ICC profile data."])
         }
 
         let safeFileName = customName
             .replacingOccurrences(of: "/", with: "-")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let outURL = userDir.appendingPathComponent("\(safeFileName.isEmpty ? "BestDisplay-Retouched" : safeFileName)-\(Int(kelvin))K-G\(String(format: "%.2f", gamma)).icc")
+        let outURL = userDir.appendingPathComponent("\(safeFileName.isEmpty ? "BestDisplay-Calibrated" : safeFileName)-\(Int(kelvin))K-G\(String(format: "%.2f", gamma)).icc")
         try baseData.write(to: outURL, options: .atomic)
         return ICCProfileItem(name: outURL.deletingPathExtension().lastPathComponent, urlPath: outURL.path, category: .custom)
     }

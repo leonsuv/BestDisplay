@@ -83,7 +83,7 @@ private func runMCPStdioLoop() {
                 resp = [
                     "jsonrpc": "2.0",
                     "id": idVal,
-                    "error": ["code": -32000, "message": "BestDisplay.app läuft aktuell nicht. Bitte starte BestDisplay.app."]
+                    "error": ["code": -32000, "message": "BestDisplay.app is not currently running. Launch BestDisplay.app first."]
                 ]
             }
             if let resp,
@@ -100,18 +100,18 @@ private func printHelp() {
     print("""
     BestDisplay CLI & MCP Launcher v1.0.0
 
-    Verwendung:
-      bestdisplay list                                       Alle Displays, Modi & Nits anzeigen
-      bestdisplay sensors                                    Live Umgebungslicht (Lux) & Deckelwinkel (°) lesen
-      bestdisplay set --brightness <0.0..1.0> [--display X]  Kombinierte Helligkeit setzen
-      bestdisplay set --resolution <WxH> [--hidpi on|off]    Auflösung & HiDPI wechseln
-      bestdisplay set --rotation <0|90|180|270>              Bildschirm drehen
-      bestdisplay set --hdr <on|off>                         HDR ein-/ausschalten
-      bestdisplay scene <Szenenname>                         Gespeicherte Szene aktivieren
-      bestdisplay virtual create <Name> [--preset <Preset>]  Virtuellen Bildschirm erstellen
-      bestdisplay virtual remove <Name|UUID>                 Virtuellen Bildschirm trennen
-      bestdisplay mcp --request '<JSON-RPC>'                 Einzelne MCP-Anfrage senden
-      bestdisplay --mcp-stdio                                MCP JSON-RPC 2.0 Server über stdio starten
+    Usage:
+      bestdisplay list                                       List all displays, modes & Nits
+      bestdisplay sensors                                    Read live ambient light (Lux) & lid angle (°)
+      bestdisplay set --brightness <0.0..1.0> [--display X]  Set combined hardware/sub-zero brightness
+      bestdisplay set --resolution <WxH> [--hidpi on|off]    Switch resolution & 2x HiDPI mode
+      bestdisplay set --rotation <0|90|180|270>              Rotate display
+      bestdisplay set --hdr <on|off>                         Enable or disable HDR mode
+      bestdisplay scene <SceneName>                          Activate a saved Workspace Scene
+      bestdisplay virtual create <Name> [--preset <Preset>]  Create & connect a CGVirtualDisplay
+      bestdisplay virtual remove <Name|UUID>                 Disconnect & remove a virtual display
+      bestdisplay mcp --request '<JSON-RPC>'                 Send a single MCP JSON-RPC 2.0 request
+      bestdisplay --mcp-stdio                                Start the 14-tool MCP server over stdio
     """)
 }
 
@@ -142,7 +142,7 @@ func callAppTool(_ tool: String, _ params: [String: Any] = [:]) {
     if let reply = sendDNCRequest(userInfo: ["tool": tool, "argsJSON": jsonStr]) {
         print(reply)
     } else {
-        fputs("Fehler: BestDisplay.app antwortet nicht (ist die App gestartet und CLI/MCP aktiviert?).\n", stderr)
+        fputs("Error: BestDisplay.app did not respond (ensure BestDisplay.app is running and CLI/MCP is enabled).\n", stderr)
         exit(1)
     }
 }
@@ -198,7 +198,7 @@ case "mcp":
         if let reply = sendDNCRequest(userInfo: ["mcpJSONRPC": req]) {
             print(reply)
         } else {
-            fputs("BestDisplay.app antwortet nicht.\n", stderr)
+            fputs("Error: BestDisplay.app did not respond.\n", stderr)
             exit(1)
         }
     }

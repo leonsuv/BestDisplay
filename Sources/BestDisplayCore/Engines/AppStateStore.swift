@@ -134,6 +134,15 @@ public final class AppStateStore: ObservableObject, IntegrationTargetDelegate {
             self?.executeHotkeyAction(action)
         }
         GlobalHotkeyManager.shared.reloadBindings(state.hotkeys)
+
+        NativeMediaKeyInterceptor.shared.onMediaKey = { [weak self] kind, mods in
+            self?.handleInterceptedMediaKey(kind, modifiers: mods)
+        }
+        NativeMediaKeyInterceptor.shared.syncConfiguration(
+            interceptBrightness: state.global.controlBrightnessWithNativeKeys,
+            interceptAudio: state.global.controlAudioWithNativeKeys
+        )
+
         MCPAndHTTPIntegrationEngine.shared.syncServers(settings: state.global)
 
         // Register CoreGraphics display reconfiguration listener
@@ -154,6 +163,10 @@ public final class AppStateStore: ObservableObject, IntegrationTargetDelegate {
 
     public func saveState() {
         BDLoc.setLanguage(state.global.languageCode)
+        NativeMediaKeyInterceptor.shared.syncConfiguration(
+            interceptBrightness: state.global.controlBrightnessWithNativeKeys,
+            interceptAudio: state.global.controlAudioWithNativeKeys
+        )
         persistence.save(state)
     }
 
@@ -370,7 +383,7 @@ public final class AppStateStore: ObservableObject, IntegrationTargetDelegate {
             NotchAndGlassOSDPresenter.shared.present(
                 OSDPayload(
                     sfSymbol: clamped > 1.01 ? "sun.max.trianglebadge.exclamationmark.fill" : "sun.max.fill",
-                    title: "Helligkeit",
+                    title: BDLoc.tr("Helligkeit"),
                     deviceName: displayTitle(for: disp),
                     normalizedValue: clamped,
                     valueText: nitsText,
@@ -786,7 +799,7 @@ public final class AppStateStore: ObservableObject, IntegrationTargetDelegate {
         saveState()
     }
 
-    public func applyStagedDisplayOverrides() {
+    public func applyStagedDisplayOverrides(installToSystem: Bool = true) {
         guard let disp = activeDisplay,
               let cfg = state.perDisplay[disp.key] else { return }
 
@@ -802,16 +815,34 @@ public final class AppStateStore: ObservableObject, IntegrationTargetDelegate {
             )
             let xmlData = try DisplayOverrideEngine.serializePlistXML(plistDict)
             let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            let dir = appSupport.appendingPathComponent(
-                String(format: "BestDisplay/StagedOverrides/DisplayVendorID-%x", disp.vendorID),
-                isDirectory: true
-            )
+            let vendorFolder = String(format: "DisplayVendorID-%x", disp.vendorID)
+            let productFile = String(format: "DisplayProductID-%x", disp.modelID)
+            let dir = appSupport.appendingPathComponent("BestDisplay/StagedOverrides/\(vendorFolder)", isDirectory: true)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let fileURL = dir.appendingPathComponent(String(format: "DisplayProductID-%x", disp.modelID))
+            let fileURL = dir.appendingPathComponent(productFile)
             try xmlData.write(to: fileURL, options: .atomic)
 
-            state.hasPendingSystemOverrideChanges = false
-            lastOverrideStatusMessage = "Validierte Override-Datei bereitgestellt unter \(fileURL.path) (Anti-Crop-Prüfung bestanden)."
+            if installToSystem && cfg.overrideDraft.editSystemSettingsForModel {
+                let sysDir = "/Library/Displays/Contents/Resources/Overrides/\(vendorFolder)"
+                let sysFile = "\(sysDir)/\(productFile)"
+                let escapedSrc = fileURL.path.replacingOccurrences(of: "'", with: "'\\''")
+                let shellCmd = "mkdir -p '\(sysDir)' && cp '\(escapedSrc)' '\(sysFile)' && chmod 644 '\(sysFile)'"
+                let appleScriptSrc = "do shell script \"\(shellCmd.replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges"
+                var errDict: NSDictionary?
+                if let script = NSAppleScript(source: appleScriptSrc) {
+                    script.executeAndReturnError(&errDict)
+                }
+                if let errDict {
+                    let errMsg = (errDict[NSAppleScript.errorMessage] as? String) ?? "Administrator authorization cancelled."
+                    lastOverrideStatusMessage = "Staged at \(fileURL.path) (System install skipped: \(errMsg))"
+                } else {
+                    state.hasPendingSystemOverrideChanges = false
+                    lastOverrideStatusMessage = "Installed validated override to \(sysFile) (reboot macOS to activate new scale-resolutions)."
+                }
+            } else {
+                state.hasPendingSystemOverrideChanges = false
+                lastOverrideStatusMessage = "Staged validated override at \(fileURL.path) (Anti-Crop Guard passed)."
+            }
             ConsoleLogStore.shared.log(.info, subsystem: "Overrides", lastOverrideStatusMessage!)
             saveState()
         } catch {
@@ -1070,6 +1101,107 @@ public final class AppStateStore: ObservableObject, IntegrationTargetDelegate {
                 return displays.first(where: { $0.displayID == id })
             }
             return activeDisplay
+        }
+    }
+
+    // MARK: - Native Apple Media Keys Handler (Brightness / Volume / Mute + Modifiers)
+
+    public func handleInterceptedMediaKey(_ kind: InterceptedMediaKeyKind, modifiers: MediaKeyModifierContext) {
+        let eligible = displays.filter { state.perDisplay[$0.key]?.keyboardControlsAffectDisplay ?? true }
+        let primary = resolveKeyboardTargetDisplay() ?? activeDisplay
+
+        let targets: [RuntimeDisplay]
+        if modifiers.targetBuiltInOnly {
+            targets = eligible.filter(\.isBuiltIn)
+        } else if modifiers.targetExternalOnly {
+            targets = eligible.filter { !$0.isBuiltIn }
+        } else if modifiers.targetOtherDisplays, let p = primary {
+            targets = eligible.filter { $0.displayID != p.displayID }
+        } else if state.global.videoKeyboardRouting == .allEligibleScreens {
+            targets = eligible
+        } else if let p = primary {
+            targets = [p]
+        } else {
+            targets = []
+        }
+
+        guard !targets.isEmpty else { return }
+
+        switch kind {
+        case .brightnessUp, .brightnessDown:
+            let dir = (kind == .brightnessUp) ? 1 : -1
+            let fine = modifiers.isFineStep || state.global.fineScaleDefaultForBrightnessKeys
+            for (idx, d) in targets.enumerated() {
+                guard let cfg = state.perDisplay[d.key] else { continue }
+                let maxVal = cfg.xdrBoostEnabled ? max(1.2, d.potentialEDR) : 1.0
+                let next = StepControlMath.nextSteppedValue(
+                    current: cfg.combinedBrightness,
+                    direction: dir,
+                    isFine: fine,
+                    totalLogicalSteps: state.global.totalLogicalSteps,
+                    standardStepSize: state.global.standardStepSize,
+                    fineStepSize: state.global.fineStepSize,
+                    maxUpperValue: maxVal,
+                    insertNeutral100Detent: state.global.insert100PercentNeutralStepForHDR
+                )
+                setCombinedBrightness(next, for: d.displayID, syncGroup: !modifiers.bypassGroupSync, showOSD: idx == 0)
+            }
+
+        case .volumeUp, .volumeDown:
+            let dir = (kind == .volumeUp) ? 1 : -1
+            let fine = modifiers.isFineStep
+            for (idx, d) in targets.enumerated() {
+                guard var dCfg = state.perDisplay[d.key] else { continue }
+                let cur = DeviceControllerDispatcher.shared.currentAudioVolume(for: dCfg.deviceControl)
+                let next = StepControlMath.nextSteppedValue(
+                    current: cur,
+                    direction: dir,
+                    isFine: fine,
+                    totalLogicalSteps: state.global.totalLogicalSteps,
+                    standardStepSize: state.global.standardStepSize,
+                    fineStepSize: state.global.fineStepSize,
+                    maxUpperValue: 1.0,
+                    insertNeutral100Detent: false
+                )
+                DeviceControllerDispatcher.shared.setAudioVolume(next, for: d.displayID, config: &dCfg.deviceControl)
+                state.perDisplay[d.key] = dCfg
+                if idx == 0 && state.global.showBrightnessVolumeMuteOSD && dCfg.deviceControl.showVolumeOSDOnKeyboardControl {
+                    NotchAndGlassOSDPresenter.shared.present(
+                        OSDPayload(
+                            sfSymbol: next <= 0.005 ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                            title: BDLoc.tr("Lautstärke"),
+                            deviceName: displayTitle(for: d),
+                            normalizedValue: next,
+                            valueText: "\(Int((next * 100).rounded()))%",
+                            targetDisplayID: d.displayID
+                        ),
+                        settings: state.global
+                    )
+                }
+            }
+            saveState()
+
+        case .mute:
+            for (idx, d) in targets.enumerated() {
+                guard var dCfg = state.perDisplay[d.key] else { continue }
+                let muted = DeviceControllerDispatcher.shared.toggleAudioMute(for: d.displayID, config: &dCfg.deviceControl)
+                state.perDisplay[d.key] = dCfg
+                if idx == 0 && state.global.showBrightnessVolumeMuteOSD && dCfg.deviceControl.showVolumeOSDOnKeyboardControl {
+                    let vol = muted ? 0.0 : DeviceControllerDispatcher.shared.currentAudioVolume(for: dCfg.deviceControl)
+                    NotchAndGlassOSDPresenter.shared.present(
+                        OSDPayload(
+                            sfSymbol: muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                            title: BDLoc.tr("Lautstärke"),
+                            deviceName: displayTitle(for: d),
+                            normalizedValue: vol,
+                            valueText: muted ? "Muted" : "\(Int((vol * 100).rounded()))%",
+                            targetDisplayID: d.displayID
+                        ),
+                        settings: state.global
+                    )
+                }
+            }
+            saveState()
         }
     }
 

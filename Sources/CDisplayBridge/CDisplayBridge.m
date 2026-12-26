@@ -523,28 +523,43 @@ static void *BDIOMobileFBHandle(void) {
 
 + (io_service_t)ioFramebufferServiceForDisplay:(CGDirectDisplayID)displayID {
     BOOL wantBuiltin = CGDisplayIsBuiltin(displayID) != 0;
+    uint32_t targetUnit = CGDisplayUnitNumber(displayID);
     const char *classes[] = { "IOMobileFramebufferAP", "IOMobileFramebuffer", "IOFramebuffer" };
+    io_service_t firstFallback = IO_OBJECT_NULL;
+
     for (size_t c = 0; c < 3; c++) {
         io_iterator_t iter = IO_OBJECT_NULL;
         if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(classes[c]), &iter) == KERN_SUCCESS) {
             io_service_t svc = IO_OBJECT_NULL;
+            uint32_t externalIdx = 0;
             while ((svc = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
-                CFTypeRef normalProp = IORegistryEntryCreateCFProperty(svc, CFSTR("NormalMode"), kCFAllocatorDefault, 0);
                 io_name_t path;
                 IORegistryEntryGetPath(svc, kIOServicePlane, path);
                 NSString *pathStr = [NSString stringWithUTF8String:path];
                 BOOL isDisp0 = [pathStr containsString:@"disp0"];
-                if (normalProp) CFRelease(normalProp);
-                if ((wantBuiltin && isDisp0) || (!wantBuiltin && !isDisp0)) {
+
+                if (wantBuiltin && isDisp0) {
+                    if (firstFallback != IO_OBJECT_NULL) IOObjectRelease(firstFallback);
                     IOObjectRelease(iter);
                     return svc;
+                } else if (!wantBuiltin && !isDisp0) {
+                    if (externalIdx == targetUnit || targetUnit == 0) {
+                        if (firstFallback != IO_OBJECT_NULL) IOObjectRelease(firstFallback);
+                        IOObjectRelease(iter);
+                        return svc;
+                    }
+                    if (firstFallback == IO_OBJECT_NULL) {
+                        IOObjectRetain(svc);
+                        firstFallback = svc;
+                    }
+                    externalIdx++;
                 }
                 IOObjectRelease(svc);
             }
             IOObjectRelease(iter);
         }
     }
-    return IO_OBJECT_NULL;
+    return firstFallback;
 }
 
 + (NSDictionary<NSString *, id> *)ioRegistryDisplayInfo:(CGDirectDisplayID)displayID {
@@ -918,26 +933,59 @@ typedef struct {
     IOAVServiceCreateWithServiceFn createFn = (IOAVServiceCreateWithServiceFn)dlsym(ioKit, "IOAVServiceCreateWithService");
     if (!createFn) return NULL;
 
+    // Determine ordinal index among active external displays so multi-monitor DDC targets the exact port
+    CGDirectDisplayID activeIDs[16] = {0};
+    uint32_t activeCount = 0;
+    CGGetActiveDisplayList(16, activeIDs, &activeCount);
+    uint32_t targetExternalOrdinal = 0;
+    uint32_t curExt = 0;
+    for (uint32_t i = 0; i < activeCount; i++) {
+        if (!CGDisplayIsBuiltin(activeIDs[i])) {
+            if (activeIDs[i] == displayID) {
+                targetExternalOrdinal = curExt;
+                break;
+            }
+            curExt++;
+        }
+    }
+
     io_iterator_t iter = IO_OBJECT_NULL;
     if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("DCPAVServiceProxy"), &iter) != KERN_SUCCESS) {
         return NULL;
     }
-    BDIOAVServiceRef found = NULL;
+    BDIOAVServiceRef fallback = NULL;
+    BDIOAVServiceRef matched = NULL;
+    uint32_t externalProxyIdx = 0;
     io_service_t svc = IO_OBJECT_NULL;
     while ((svc = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
         CFTypeRef loc = IORegistryEntryCreateCFProperty(svc, CFSTR("Location"), kCFAllocatorDefault, 0);
         NSString *locStr = loc ? [(__bridge id)loc description] : @"";
         if (loc) CFRelease(loc);
         if ([locStr isEqualToString:@"External"]) {
-            found = createFn(kCFAllocatorDefault, svc);
+            BDIOAVServiceRef candidate = createFn(kCFAllocatorDefault, svc);
             IOObjectRelease(svc);
-            if (found) break;
+            if (candidate) {
+                if (externalProxyIdx == targetExternalOrdinal) {
+                    matched = candidate;
+                    break;
+                }
+                if (!fallback) {
+                    fallback = candidate;
+                } else {
+                    CFRelease(candidate);
+                }
+                externalProxyIdx++;
+            }
         } else {
             IOObjectRelease(svc);
         }
     }
     IOObjectRelease(iter);
-    return found;
+    if (matched) {
+        if (fallback) CFRelease(fallback);
+        return matched;
+    }
+    return fallback;
 }
 
 + (BOOL)isDDCSupported:(CGDirectDisplayID)displayID {

@@ -375,3 +375,161 @@ public final class GlobalHotkeyManager {
         idToAction.removeAll()
     }
 }
+
+// MARK: - Native Apple Media Keys (NX_SYSDEFINED Brightness / Volume / Mute + F14/F15) CGEventTap Interceptor
+
+public enum InterceptedMediaKeyKind: Sendable {
+    case brightnessUp
+    case brightnessDown
+    case volumeUp
+    case volumeDown
+    case mute
+}
+
+public struct MediaKeyModifierContext: Sendable {
+    public let bypassGroupSync: Bool     // ⇧ Shift (without Option/Command)
+    public let targetBuiltInOnly: Bool   // ⌃ Control (without Command)
+    public let targetExternalOnly: Bool  // ⌃ Control + ⌘ Command
+    public let targetOtherDisplays: Bool // ⇧ Shift + ⌘ Command
+    public let isFineStep: Bool          // ⇧ Shift + ⌥ Option
+}
+
+@MainActor
+public final class NativeMediaKeyInterceptor {
+    public static let shared = NativeMediaKeyInterceptor()
+
+    nonisolated(unsafe) private var eventTap: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
+    public var interceptBrightness: Bool = false
+    public var interceptAudio: Bool = false
+    public var onMediaKey: ((InterceptedMediaKeyKind, MediaKeyModifierContext) -> Void)?
+
+    private init() {}
+
+    public func syncConfiguration(interceptBrightness: Bool, interceptAudio: Bool) {
+        self.interceptBrightness = interceptBrightness
+        self.interceptAudio = interceptAudio
+
+        if interceptBrightness || interceptAudio {
+            startTapIfPossible()
+        } else {
+            stopTap()
+        }
+    }
+
+    private func startTapIfPossible() {
+        guard eventTap == nil else { return }
+        // Event type 14 == NSEvent.EventType.systemDefined (NX_SYSDEFINED media keys), plus keyDown for F14 (107) / F15 (113)
+        let sysDefinedMask: CGEventMask = (1 << 14)
+        let keyDownMask: CGEventMask = (1 << CGEventType.keyDown.rawValue)
+        let mask = sysDefinedMask | keyDownMask
+
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: { (_, type, cgEvent, userInfo) -> Unmanaged<CGEvent>? in
+                guard let userInfo else { return Unmanaged.passUnretained(cgEvent) }
+                let interceptor = Unmanaged<NativeMediaKeyInterceptor>.fromOpaque(userInfo).takeUnretainedValue()
+
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    if let t = interceptor.eventTap {
+                        CGEvent.tapEnable(tap: t, enable: true)
+                    }
+                    return Unmanaged.passUnretained(cgEvent)
+                }
+
+                // 1. Standard F14 (107 = Brightness Down) & F15 (113 = Brightness Up) on external keyboards
+                if type == .keyDown {
+                    let keyCode = cgEvent.getIntegerValueField(.keyboardEventKeycode)
+                    if (keyCode == 107 || keyCode == 113), interceptor.interceptBrightness {
+                        let mods = Self.parseModifiers(cgEvent.flags)
+                        let kind: InterceptedMediaKeyKind = (keyCode == 113) ? .brightnessUp : .brightnessDown
+                        Task { @MainActor in
+                            interceptor.onMediaKey?(kind, mods)
+                        }
+                        return nil
+                    }
+                    return Unmanaged.passUnretained(cgEvent)
+                }
+
+                // 2. NX_SYSDEFINED (type 14, subtype 8) Apple hardware Brightness & Volume media keys
+                if type.rawValue == 14, let nsEvent = NSEvent(cgEvent: cgEvent), nsEvent.subtype.rawValue == 8 {
+                    let data1 = nsEvent.data1
+                    let hwKeyCode = (data1 & 0xFFFF0000) >> 16
+                    let keyFlags = (data1 & 0x0000FFFF)
+                    let keyState = ((keyFlags & 0xFF00) >> 8)
+                    let isKeyDown = (keyState == 0x0A)
+
+                    let kind: InterceptedMediaKeyKind?
+                    switch hwKeyCode {
+                    case 2, 21: // NX_KEYTYPE_BRIGHTNESS_UP
+                        kind = interceptor.interceptBrightness ? .brightnessUp : nil
+                    case 3, 22: // NX_KEYTYPE_BRIGHTNESS_DOWN
+                        kind = interceptor.interceptBrightness ? .brightnessDown : nil
+                    case 0:     // NX_KEYTYPE_SOUND_UP
+                        kind = interceptor.interceptAudio ? .volumeUp : nil
+                    case 1:     // NX_KEYTYPE_SOUND_DOWN
+                        kind = interceptor.interceptAudio ? .volumeDown : nil
+                    case 7:     // NX_KEYTYPE_MUTE
+                        kind = interceptor.interceptAudio ? .mute : nil
+                    default:
+                        kind = nil
+                    }
+
+                    if let kind {
+                        if isKeyDown {
+                            let mods = Self.parseModifiers(cgEvent.flags)
+                            Task { @MainActor in
+                                interceptor.onMediaKey?(kind, mods)
+                            }
+                        }
+                        // Consume both keyDown and keyUp so macOS default HUD doesn't double-fire
+                        return nil
+                    }
+                }
+
+                return Unmanaged.passUnretained(cgEvent)
+            },
+            userInfo: selfPtr
+        ) else {
+            // Accessibility permission not yet granted; fail gracefully without crashing
+            return
+        }
+
+        let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        self.eventTap = tap
+        self.runLoopSource = src
+    }
+
+    public func stopTap() {
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+        }
+        if let src = runLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
+        }
+        runLoopSource = nil
+        eventTap = nil
+    }
+
+    nonisolated private static func parseModifiers(_ flags: CGEventFlags) -> MediaKeyModifierContext {
+        let shift = flags.contains(.maskShift)
+        let ctrl  = flags.contains(.maskControl)
+        let opt   = flags.contains(.maskAlternate)
+        let cmd   = flags.contains(.maskCommand)
+
+        let isFine = shift && opt
+        return MediaKeyModifierContext(
+            bypassGroupSync: shift && !opt && !cmd,
+            targetBuiltInOnly: ctrl && !cmd,
+            targetExternalOnly: ctrl && cmd,
+            targetOtherDisplays: shift && cmd,
+            isFineStep: isFine
+        )
+    }
+}
