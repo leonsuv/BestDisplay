@@ -72,11 +72,14 @@ public final class AppStateStore: ObservableObject, IntegrationTargetDelegate {
     @Published public var colorPresentationMode: ColorPresentationMode = .standard
     @Published public var isGlobalPreventSleepActive: Bool = false
 
-    // UI Window / Feature Triggers
+    // UI Window / Feature Triggers & Live macOS TCC Permission Status
     @Published public var isDetachedMenuVisible: Bool = false
     @Published public var isVirtualRemoteVisible: Bool = false
     @Published public var isVideoFilterWindowVisible: Bool = false
     @Published public var isCalibrationTestSuiteVisible: Bool = false
+    @Published public var isPermissionsOnboardingVisible: Bool = false
+    @Published public private(set) var isAccessibilityGranted: Bool = BDSystemBridge.isAccessibilityTrusted(false)
+    @Published public private(set) var isScreenRecordingGranted: Bool = BDSystemBridge.hasScreenRecordingPermission()
     @Published public var lastOverrideStatusMessage: String? = nil
 
     private let persistence: PersistenceManager
@@ -621,6 +624,7 @@ public final class AppStateStore: ObservableObject, IntegrationTargetDelegate {
     // MARK: - Live Sensors (Ambient Light Lux + Lid Angle °) & System Appearance
 
     public func pollSensors() {
+        refreshPermissions()
         let angle = BDSystemBridge.readLidAngleDegrees()
         self.liveLidAngleDegrees = angle >= 0 ? angle : nil
 
@@ -660,11 +664,49 @@ public final class AppStateStore: ObservableObject, IntegrationTargetDelegate {
         self.isTrueToneEnabled = BDSystemBridge.isTrueToneEnabled()
     }
 
+    public func refreshPermissions() {
+        let axNow = BDSystemBridge.isAccessibilityTrusted(false)
+        let srNow = BDSystemBridge.hasScreenRecordingPermission()
+        if axNow != isAccessibilityGranted {
+            isAccessibilityGranted = axNow
+            // Immediately attach or detach the media-key CGEventTap as soon as Accessibility is toggled in System Settings!
+            NativeMediaKeyInterceptor.shared.syncConfiguration(
+                interceptBrightness: state.global.controlBrightnessWithNativeKeys,
+                interceptAudio: state.global.controlAudioWithNativeKeys
+            )
+        }
+        if srNow != isScreenRecordingGranted {
+            isScreenRecordingGranted = srNow
+        }
+    }
+
+    public func requestAccessibilityPermission() {
+        _ = BDSystemBridge.isAccessibilityTrusted(true)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.refreshPermissions()
+        }
+    }
+
+    public func requestScreenRecordingPermission() {
+        _ = BDSystemBridge.requestScreenRecordingPermission()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.refreshPermissions()
+        }
+    }
+
     public func setSystemDarkMode(_ dark: Bool) {
-        let script = "tell application \"System Events\" to tell appearance preferences to set dark mode to \(dark ? "true" : "false")"
-        if let appleScript = NSAppleScript(source: script) {
-            var err: NSDictionary?
-            appleScript.executeAndReturnError(&err)
+        if !BDSystemBridge.setSystemDarkModeEnabled(dark) {
+            let script = "tell application \"System Events\" to tell appearance preferences to set dark mode to \(dark ? "true" : "false")"
+            if let appleScript = NSAppleScript(source: script) {
+                var err: NSDictionary?
+                appleScript.executeAndReturnError(&err)
+            }
         }
         self.isDarkMode = dark
     }

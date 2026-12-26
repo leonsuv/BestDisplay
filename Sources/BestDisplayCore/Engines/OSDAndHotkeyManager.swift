@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import Carbon
 import CoreGraphics
+import CDisplayBridge
 
 // MARK: - Configurable 64 / 4 / 1 Step Mathematics (with 100% Neutral HDR Detent)
 
@@ -419,6 +420,8 @@ public final class NativeMediaKeyInterceptor {
 
     private func startTapIfPossible() {
         guard eventTap == nil else { return }
+        // Never call CGEvent.tapCreate unless Accessibility is already trusted, avoiding surprise uninvited macOS popups!
+        guard BDSystemBridge.isAccessibilityTrusted(false) else { return }
         // Event type 14 == NSEvent.EventType.systemDefined (NX_SYSDEFINED media keys), plus keyDown for F14 (107) / F15 (113)
         let sysDefinedMask: CGEventMask = (1 << 14)
         let keyDownMask: CGEventMask = (1 << CGEventType.keyDown.rawValue)

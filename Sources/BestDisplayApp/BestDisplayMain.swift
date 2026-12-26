@@ -24,6 +24,7 @@ final class BestDisplayAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private var consoleWindow: NSWindow?
     private var remoteWindow: NSWindow?
     private var testSuiteWindow: NSWindow?
+    private var permissionsWindow: NSWindow?
     private var cancellables = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -53,6 +54,11 @@ final class BestDisplayAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
         if args.contains("--detached-menu") {
             toggleDetachedFloatingMenu()
+        }
+
+        let isAutomatedCapture = args.contains("--settings-tab") || args.contains("--detached-menu")
+        if args.contains("--permissions") || (!isAutomatedCapture && !store.isAccessibilityGranted && !store.state.global.hasDismissedPermissionsOnboarding) {
+            store.isPermissionsOnboardingVisible = true
         }
     }
 
@@ -104,6 +110,11 @@ final class BestDisplayAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         store.$isCalibrationTestSuiteVisible
             .receive(on: RunLoop.main)
             .sink { [weak self] visible in self?.syncTestSuiteWindow(visible: visible) }
+            .store(in: &cancellables)
+
+        store.$isPermissionsOnboardingVisible
+            .receive(on: RunLoop.main)
+            .sink { [weak self] visible in self?.syncPermissionsWindow(visible: visible) }
             .store(in: &cancellables)
     }
 
@@ -411,6 +422,42 @@ final class BestDisplayAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    private func syncPermissionsWindow(visible: Bool) {
+        if !visible {
+            permissionsWindow?.orderOut(nil)
+            return
+        }
+        popover.performClose(nil)
+        let win = permissionsWindow ?? {
+            let w = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 560, height: 340),
+                styleMask: [.titled, .closable, .fullSizeContentView],
+                backing: .buffered,
+                defer: false
+            )
+            w.title = "BestDisplay Permissions"
+            w.titleVisibility = .hidden
+            w.titlebarAppearsTransparent = true
+            w.appearance = NSAppearance(named: .darkAqua)
+            w.backgroundColor = NSColor(calibratedRed: 0.055, green: 0.062, blue: 0.084, alpha: 1.0)
+            w.center()
+            w.isReleasedWhenClosed = false
+            w.delegate = self
+            permissionsWindow = w
+            return w
+        }()
+        win.contentView = NSHostingView(
+            rootView: PermissionsOnboardingView(
+                store: store,
+                onDismiss: { [weak self] in
+                    self?.store.isPermissionsOnboardingVisible = false
+                }
+            )
+        )
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     func windowWillClose(_ notification: Notification) {
         guard let win = notification.object as? NSWindow else { return }
         if win === detachedPanel {
@@ -419,6 +466,8 @@ final class BestDisplayAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
             store.isVirtualRemoteVisible = false
         } else if win === testSuiteWindow {
             store.isCalibrationTestSuiteVisible = false
+        } else if win === permissionsWindow {
+            store.isPermissionsOnboardingVisible = false
         } else if win === settingsWindow {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
                 self?.updateDockPolicy(forceSettingsOpen: false)

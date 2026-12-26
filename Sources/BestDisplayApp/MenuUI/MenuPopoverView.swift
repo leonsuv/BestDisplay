@@ -260,6 +260,34 @@ public struct MenuPopoverView: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
             .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.055)))
+
+            if !store.isAccessibilityGranted
+                && (store.state.global.controlBrightnessWithNativeKeys || store.state.global.controlAudioWithNativeKeys)
+                && !store.state.global.hideWarningsInActionBar
+                && !CommandLine.arguments.contains("--detached-menu") {
+                Button {
+                    store.isPermissionsOnboardingVisible = true
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "lock.shield.fill")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.orange)
+                        Text(verbatim: BDLoc.tr("Medientasten-Zugriff fehlt — Berechtigung erteilen"))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.orange.opacity(0.14)))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.orange.opacity(0.35), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+            }
         }
     }
 

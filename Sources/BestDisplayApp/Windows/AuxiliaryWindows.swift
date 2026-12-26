@@ -535,3 +535,104 @@ public struct DisplayInspectorSheetView: View {
         .frame(width: 800, height: 640)
     }
 }
+
+// MARK: - First-Launch & On-Demand macOS System Permissions Setup Window
+
+public struct PermissionsOnboardingView: View {
+    @ObservedObject var store: AppStateStore
+    public var onDismiss: () -> Void
+
+    public init(store: AppStateStore, onDismiss: @escaping () -> Void) {
+        self.store = store
+        self.onDismiss = onDismiss
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            HStack(spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [BDTheme.accent.opacity(0.38), BDTheme.accentCyan.opacity(0.14)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: 48, height: 48)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(BDTheme.accent.opacity(0.55), lineWidth: 1)
+                        )
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundStyle(.white)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: BDLoc.tr("Systemberechtigungen für BestDisplay"))
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundStyle(.white)
+                    Text(verbatim: BDLoc.tr("100 % lokal ohne Telemetrie — Berechtigungen schalten Medientasten & PiP-Streams frei."))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.white.opacity(0.58))
+                }
+            }
+
+            SettingsGroupCard(
+                title: "Erforderliche & optionale macOS-Zugriffsrechte",
+                subtitle: "Status aktualisiert sich automatisch live nach dem Umschalten in den Systemeinstellungen"
+            ) {
+                SettingsLabeledRow(
+                    "Bedienungshilfen (Helligkeits- & Lautstärketasten)",
+                    subtitle: "Erforderlich zum Abfangen nativer Apple-Medientasten (F1/F2, F14/F15) mit 64-Stufen-Skala."
+                ) {
+                    if store.isAccessibilityGranted {
+                        BadgePill("Erteilt", color: .green, prominent: true)
+                    } else {
+                        BespokeButton("Zugriff erlauben", icon: "checkmark.shield", style: .primary, accent: BDTheme.accent, compact: true) {
+                            store.requestAccessibilityPermission()
+                        }
+                    }
+                }
+
+                HairlineDivider()
+
+                SettingsLabeledRow(
+                    "Bildschirmaufnahme (Optional — PiP & Streaming)",
+                    subtitle: "Nur erforderlich für Bild-in-Bild, Display-Streaming und das Videofilter-Fenster."
+                ) {
+                    if store.isScreenRecordingGranted {
+                        BadgePill("Erteilt", color: .green, prominent: true)
+                    } else {
+                        BespokeButton("Freigeben", icon: "rectangle.inset.filled.and.person.filled", style: .glass, compact: true) {
+                            store.requestScreenRecordingPermission()
+                        }
+                    }
+                }
+            }
+
+            HStack {
+                BespokeButton("Status prüfen", icon: "arrow.clockwise", style: .glass, compact: true) {
+                    store.refreshPermissions()
+                }
+                Spacer()
+                BespokeButton(
+                    store.isAccessibilityGranted ? "Fertig" : "Später einrichten",
+                    icon: store.isAccessibilityGranted ? "checkmark" : nil,
+                    style: store.isAccessibilityGranted ? .primary : .glass,
+                    accent: BDTheme.accent
+                ) {
+                    store.state.global.hasDismissedPermissionsOnboarding = true
+                    store.saveState()
+                    onDismiss()
+                }
+            }
+        }
+        .padding(24)
+        .frame(width: 560)
+        .background(SettingsPalette.windowBg)
+        .environment(\.locale, Locale(identifier: store.state.global.languageCode))
+        .preferredColorScheme(.dark)
+    }
+}

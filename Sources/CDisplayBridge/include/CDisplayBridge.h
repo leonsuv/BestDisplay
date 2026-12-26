@@ -127,6 +127,12 @@ NS_ASSUME_NONNULL_BEGIN
 + (uint32_t)acquirePreventDisplaySleepAssertion:(NSString *)reason;
 + (void)releasePowerAssertion:(uint32_t)assertionID;
 
+// --- macOS TCC Permissions & Native SkyLight Appearance ---
++ (BOOL)isAccessibilityTrusted:(BOOL)promptUser;
++ (BOOL)hasScreenRecordingPermission;
++ (BOOL)requestScreenRecordingPermission;
++ (BOOL)setSystemDarkModeEnabled:(BOOL)dark;
+
 @end
 
 NS_ASSUME_NONNULL_END

@@ -864,6 +864,7 @@ public struct GlobalAppSettings: Codable, Equatable {
     // UI & Help & Language (defaults to English; supports all 39 in-app languages)
     public var languageCode: String = "en"
     public var showInlineHelp: Bool = true
+    public var hasDismissedPermissionsOnboarding: Bool = false
 
     // Displays Overview & Advanced Display Settings
     public var showDisconnectedDisplaysInSettings: Bool = false

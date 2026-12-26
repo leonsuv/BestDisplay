@@ -486,7 +486,27 @@ public enum BDLoc {
             "Nacht-Modus Sub-Zero": "Night Mode Sub-Zero",
             "Präsentation & Helligkeit 100%": "Presentation 100%",
             "Quadrat": "Square",
-            "Fotografie": "Photography"
+            "Fotografie": "Photography",
+            "Systemberechtigungen für BestDisplay": "System Permissions for BestDisplay",
+            "100 % lokal ohne Telemetrie — Berechtigungen schalten Medientasten & PiP-Streams frei.": "100% local with zero telemetry — permissions unlock native media keys & PiP streaming.",
+            "Erforderliche & optionale macOS-Zugriffsrechte": "Required & Optional macOS Permissions",
+            "Status aktualisiert sich automatisch live nach dem Umschalten in den Systemeinstellungen": "Status updates automatically in real time once toggled in macOS System Settings",
+            "Bedienungshilfen (Helligkeits- & Lautstärketasten)": "Accessibility (Brightness & Volume Media Keys)",
+            "Erforderlich zum Abfangen nativer Apple-Medientasten (F1/F2, F14/F15) mit 64-Stufen-Skala.": "Required to intercept native Apple media keys (F1/F2, F14/F15) with 64-step precision.",
+            "Bildschirmaufnahme (Optional — PiP & Streaming)": "Screen Recording (Optional — PiP & Streaming)",
+            "Nur erforderlich für Bild-in-Bild, Display-Streaming und das Videofilter-Fenster.": "Only needed for Picture-in-Picture, Display Streaming, and the Video Filter window.",
+            "Erteilt": "Granted",
+            "Zugriff erlauben": "Grant Access",
+            "Freigeben": "Enable",
+            "Status prüfen": "Refresh Status",
+            "Später einrichten": "Set Up Later",
+            "Medientasten-Zugriff fehlt — Berechtigung erteilen": "Media Key Access Required — Grant Permission",
+            "macOS-Systemberechtigungen": "macOS System Permissions",
+            "Erforderlich für das Abfangen nativer Helligkeits-/Lautstärketasten und optionale PiP-Streams": "Required for native brightness/volume key interception and optional PiP streaming",
+            "Schaltet F1/F2, F14/F15 und Lautstärketasten für BestDisplay frei.": "Unlocks F1/F2, F14/F15, and volume media keys for BestDisplay.",
+            "Nur für ScreenCaptureKit Bild-in-Bild und Display-Streaming benötigt.": "Only required for ScreenCaptureKit Picture-in-Picture and Display Streaming.",
+            "BEREIT": "READY",
+            "AKTION NÖTIG": "ACTION NEEDED"
         ]
         if let hit = builtinPresetsEn[key] { return hit }
         return key

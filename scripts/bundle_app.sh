@@ -195,10 +195,16 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <false/>
     <key>NSSupportsSuddenTermination</key>
     <false/>
+    <key>NSAccessibilityUsageDescription</key>
+    <string>BestDisplay uses Accessibility access to intercept native brightness and volume keys for 64-step combined Nits and DDC monitor control.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>BestDisplay uses Screen Recording only when you start Picture-in-Picture, Display Streaming, or the real-time Video Filter window.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>BestDisplay uses AppleEvents as a fallback for system appearance automation.</string>
     <key>NSAudioCaptureUsageDescription</key>
-    <string>BestDisplay nutzt Systemaudio-Zugriff für optionale softwarebasierte Lautstärkeregelung gekoppelter Displays.</string>
+    <string>BestDisplay uses audio access for optional software volume control of coupled displays.</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>BestDisplay nutzt lokales Netzwerk für Smart-TV-/AVR-Steuerung und optionale HTTP-/MCP-Integrationen.</string>
+    <string>BestDisplay uses local network access for Smart-TV/AVR controllers and optional local HTTP/MCP integrations.</string>
 </dict>
 </plist>
 PLIST
@@ -206,5 +212,5 @@ PLIST
 echo -n "APPL????" > "$CONTENTS/PkgInfo"
 
 echo "==> [4/4] Ad-hoc signing BestDisplay.app..."
-codesign --force --deep --sign - "$APP_DIR"
+codesign --force --deep -i com.leonsuv.BestDisplay --sign - "$APP_DIR"
 echo "==> Done! App bundle created at: $APP_DIR"

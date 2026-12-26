@@ -1,5 +1,6 @@
 #import "CDisplayBridge.h"
 #import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <IOKit/IOKitLib.h>
 #import <IOKit/hid/IOHIDManager.h>
 #import <IOKit/hid/IOHIDDevice.h>
@@ -1349,6 +1350,38 @@ typedef struct {
     if (assertionID != 0) {
         IOPMAssertionRelease((IOPMAssertionID)assertionID);
     }
+}
+
+#pragma mark - macOS TCC Permissions & Native SkyLight Appearance
+
++ (BOOL)isAccessibilityTrusted:(BOOL)promptUser {
+    if (promptUser) {
+        NSDictionary *opts = @{ (__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES };
+        return AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts) != 0;
+    }
+    return AXIsProcessTrusted() != 0;
+}
+
++ (BOOL)hasScreenRecordingPermission {
+    return CGPreflightScreenCaptureAccess();
+}
+
++ (BOOL)requestScreenRecordingPermission {
+    return CGRequestScreenCaptureAccess();
+}
+
+typedef void (*SLSSetAppearanceThemeLegacyFn)(bool);
+
++ (BOOL)setSystemDarkModeEnabled:(BOOL)dark {
+    void *h = BDSkyLightHandle();
+    if (h) {
+        SLSSetAppearanceThemeLegacyFn fn = (SLSSetAppearanceThemeLegacyFn)dlsym(h, "SLSSetAppearanceThemeLegacy");
+        if (fn) {
+            fn(dark ? true : false);
+            return YES;
+        }
+    }
+    return NO;
 }
 
 @end

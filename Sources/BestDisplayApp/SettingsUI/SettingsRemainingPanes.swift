@@ -692,6 +692,40 @@ public struct KeyboardAndOSDSettingsPane: View {
                 }
             }
 
+            // Live macOS System Permissions Card
+            SettingsGroupCard(
+                title: "macOS-Systemberechtigungen",
+                subtitle: "Erforderlich für das Abfangen nativer Helligkeits-/Lautstärketasten und optionale PiP-Streams",
+                accent: accent,
+                badge: store.isAccessibilityGranted ? "BEREIT" : "AKTION NÖTIG"
+            ) {
+                SettingsLabeledRow(
+                    "Bedienungshilfen (Helligkeits- & Lautstärketasten)",
+                    subtitle: "Schaltet F1/F2, F14/F15 und Lautstärketasten für BestDisplay frei."
+                ) {
+                    if store.isAccessibilityGranted {
+                        BadgePill("Erteilt", color: .green, prominent: true)
+                    } else {
+                        BespokeButton("Zugriff erlauben", icon: "lock.shield", style: .primary, accent: accent, compact: true) {
+                            store.requestAccessibilityPermission()
+                        }
+                    }
+                }
+                HairlineDivider()
+                SettingsLabeledRow(
+                    "Bildschirmaufnahme (Optional — PiP & Streaming)",
+                    subtitle: "Nur für ScreenCaptureKit Bild-in-Bild und Display-Streaming benötigt."
+                ) {
+                    if store.isScreenRecordingGranted {
+                        BadgePill("Erteilt", color: .green, prominent: true)
+                    } else {
+                        BespokeButton("Freigeben", icon: "rectangle.inset.filled.and.person.filled", style: .glass, compact: true) {
+                            store.requestScreenRecordingPermission()
+                        }
+                    }
+                }
+            }
+
             // Interactive Live OSD Mockup Preview Stage!
             SettingsBentoCard(title: "On-Screen-Display Studio (Live-Vorschau)", subtitle: "Animiert auf Wunsch direkt aus der physischen MacBook-Notch", icon: "menubar.dock.rectangle.badge.record", accent: accent) {
                 VStack(spacing: 14) {
