@@ -85,7 +85,7 @@ public final class NotchAndGlassOSDPresenter {
 
     private init() {}
 
-    public func present(_ payload: OSDPayload, settings: GlobalAppSettings, anchorMenuBarFrame: NSRect? = nil) {
+    public func present(_ payload: OSDPayload, settings: GlobalAppSettings, anchorMenuBarFrame: NSRect? = nil, holdDuration: TimeInterval = 1.8) {
         let screen = NSScreen.screens.first { scr in
             (scr.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == payload.targetDisplayID
         } ?? NSScreen.main ?? NSScreen.screens.first
@@ -114,7 +114,7 @@ public final class NotchAndGlassOSDPresenter {
         }
 
         let earRadius: CGFloat = useNotchIsland ? 14 : 0
-        let islandBodyWidth: CGFloat = useNotchIsland ? max(physicalNotchWidth + 168, 360) : 386
+        let islandBodyWidth: CGFloat = useNotchIsland ? max(physicalNotchWidth + 168, 360) : 448
         let windowWidth: CGFloat = islandBodyWidth + earRadius * 2
         let windowHeight: CGFloat = useNotchIsland ? (notchTop + 56) : 70
 
@@ -216,7 +216,7 @@ public final class NotchAndGlassOSDPresenter {
             })
         }
         hideWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.5, holdDuration), execute: work)
     }
 }
 
@@ -249,11 +249,16 @@ private final class OSDPresentationModel: ObservableObject {
 
 /// Exact flush-top Dynamic-Island Notch path with concave top-left & top-right bezel shoulder ears
 /// and continuous rounded bottom corners — zero top border line so it melts into the physical MacBook Notch.
-private struct DynamicIslandNotchShape: Shape {
-    var earRadius: CGFloat
-    var bottomRadius: CGFloat
+public struct DynamicIslandNotchShape: Shape {
+    public var earRadius: CGFloat
+    public var bottomRadius: CGFloat
 
-    func path(in rect: CGRect) -> Path {
+    public init(earRadius: CGFloat, bottomRadius: CGFloat) {
+        self.earRadius = earRadius
+        self.bottomRadius = bottomRadius
+    }
+
+    public func path(in rect: CGRect) -> Path {
         let er = min(earRadius, rect.width * 0.15)
         let br = min(bottomRadius, (rect.height - er) * 0.85)
         let leftWallX = rect.minX + er

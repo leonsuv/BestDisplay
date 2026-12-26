@@ -21,6 +21,7 @@
   <a href="#showcase"><strong>Showcase</strong></a> ·
   <a href="#safety--emergency-display-recovery"><strong>Safety &amp; Recovery</strong></a> ·
   <a href="#menu-bar-control-center">Menu Bar UI</a> ·
+  <a href="#dynamic-island-notch--liquid-glass-osd">Live OSD</a> ·
   <a href="#settings-studio-gallery">Settings Studio</a> ·
   <a href="#features">Features</a> ·
   <a href="#why-bestdisplay-open-source-comparison">Why BestDisplay?</a> ·
@@ -83,6 +84,16 @@ Designed to feel faster and cleaner than native macOS Control Center — switch 
 
 ---
 
+## Dynamic-Island Notch & Liquid-Glass OSD
+
+Pressing native Apple brightness or volume media keys (`F1`/`F2`, `F14`/`F15`, `F10`–`F12`) or any of 85+ custom global shortcuts triggers BestDisplay's hardware-synced HUD — either expanding **seamlessly from the physical MacBook camera Notch** with flush concave bezel ears and 64-step / 1-step precision, or floating as a **translucent Liquid-Glass pill** on external monitors and non-Notch Macs.
+
+| **Dynamic-Island Notch OSD (16-Segment Nits Mode)** | **Frosted Liquid-Glass Pill OSD (XDR Headroom Mode)** |
+|---|---|
+| ![BestDisplay Dynamic-Island Notch OSD expanding seamlessly from the MacBook Notch with 85% and 425 Nits](docs/showcase-osd-notch.png) | ![BestDisplay Translucent Frosted Liquid-Glass OSD Pill with 128% XDR Upscaling and 640 Nits](docs/showcase-osd-glass.png) |
+
+---
+
 ## Settings Studio Gallery
 
 | **Displays, Live IOHID Sensors & Nits Calibration** | **2x HiDPI System Overrides & Anti-Crop Guard** |
@@ -131,7 +142,7 @@ Many macOS users search for an **open-source BetterDisplay alternative**, a **fr
 
 1. Download **`BestDisplay-1.0.0-macOS.zip`** from [**GitHub Releases**](https://github.com/leonsuv/BestDisplay/releases/latest).
 2. Extract and drag **`BestDisplay.app`** into `/Applications`.
-3. Because the open-source binary is ad-hoc signed without an Apple Developer ID certificate, clear the macOS Gatekeeper quarantine attribute before first launch:
+3. Because the open-source binary is distributed without paid Apple Developer ID notarization, clear the macOS Gatekeeper quarantine attribute before first launch:
    ```sh
    xattr -dr com.apple.quarantine /Applications/BestDisplay.app
    open /Applications/BestDisplay.app
@@ -187,7 +198,7 @@ Requires **macOS 15+** and **Swift 6.0+** (Xcode 16+ or macOS Command Line Tools
 git clone https://github.com/leonsuv/BestDisplay.git
 cd BestDisplay
 
-# Run the 48-assertion hardware bridge, EDID, HDMI-CEC DPCD, CABackdropLayer 3D-LUT/Shader, Override & MCP test suite
+# Run the 51-assertion hardware bridge, EDID, HDMI-CEC DPCD, CABackdropLayer 3D-LUT/Shader, Sub-Zero Floor, Override & MCP test suite
 swift run BestDisplayTests
 
 # Build Release binaries, generate BestDisplay.icns, bundle 39 .lproj localizations & sign with persistent local cert

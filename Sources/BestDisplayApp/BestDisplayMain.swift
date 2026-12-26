@@ -25,6 +25,7 @@ final class BestDisplayAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
     private var remoteWindow: NSWindow?
     private var testSuiteWindow: NSWindow?
     private var permissionsWindow: NSWindow?
+    private var osdBackdropWindow: NSWindow?
     private var cancellables = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -58,11 +59,40 @@ final class BestDisplayAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
         let isAutomatedCapture = args.contains("--settings-tab") || args.contains("--detached-menu") || args.contains("--osd-demo") || args.contains("--osd-glass-demo")
         if args.contains("--osd-demo") || args.contains("--osd-glass-demo") {
+            if args.contains("--osd-backdrop"), let scr = NSScreen.main ?? NSScreen.screens.first {
+                let menuBarH = max(28, scr.safeAreaInsets.top)
+                let stageW: CGFloat = 640
+                let stageH: CGFloat = 200
+                let stageRect = NSRect(
+                    x: round(scr.frame.midX - stageW / 2),
+                    y: scr.frame.maxY - stageH,
+                    width: stageW,
+                    height: stageH
+                )
+                let bw = NSWindow(contentRect: stageRect, styleMask: .borderless, backing: .buffered, defer: false)
+                bw.isOpaque = true
+                bw.hasShadow = false
+                bw.ignoresMouseEvents = true
+                bw.sharingType = .readOnly
+                bw.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()) - 2)
+                bw.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+                bw.contentView = NSHostingView(rootView: OSDCaptureBackdropView(menuBarHeight: menuBarH))
+                bw.orderFrontRegardless()
+                osdBackdropWindow = bw
+            }
+
             var demoSettings = store.state.global
             demoSettings.hideOverlaysDuringScreenshots = false
+            demoSettings.showDeviceNameInOSD = true
+            demoSettings.showNumericValueInOSD = true
+            demoSettings.showNitsInBrightnessOSD = true
             demoSettings.expandOSDFromNotch = args.contains("--osd-demo")
+            let isXDRDemo = args.contains("--osd-xdr")
             if args.contains("--osd-glass-demo") {
                 demoSettings.osdStyle = .underMenuBarIcon
+                if isXDRDemo {
+                    demoSettings.useSegmented16BarOSD = false
+                }
             }
             let devName = store.activeDisplay.map { store.displayTitle(for: $0) } ?? "Built-in Retina Display"
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
@@ -71,11 +101,12 @@ final class BestDisplayAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                         sfSymbol: "sun.max.fill",
                         title: BDLoc.tr("Helligkeit"),
                         deviceName: devName,
-                        normalizedValue: 0.85,
-                        valueText: "85% · 425 Nits",
+                        normalizedValue: isXDRDemo ? 1.28 : 0.85,
+                        valueText: isXDRDemo ? "128% · 640 Nits" : "85% · 425 Nits",
                         targetDisplayID: CGMainDisplayID()
                     ),
-                    settings: demoSettings
+                    settings: demoSettings,
+                    holdDuration: 8.0
                 )
             }
         }
@@ -591,5 +622,73 @@ final class BestDisplayAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
                 NSApp.applicationIconImage = NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
             }
         }
+    }
+}
+
+private struct OSDCaptureBackdropView: View {
+    let menuBarHeight: CGFloat
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            // Clean dark macOS Sequoia/Tahoe studio aurora desktop wallpaper backdrop
+            LinearGradient(
+                colors: [
+                    Color(red: 0.06, green: 0.10, blue: 0.20),
+                    Color(red: 0.04, green: 0.06, blue: 0.13),
+                    Color(red: 0.03, green: 0.04, blue: 0.08)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .overlay(
+                RadialGradient(
+                    colors: [Color(red: 0.14, green: 0.42, blue: 0.78).opacity(0.32), .clear],
+                    center: .init(x: 0.32, y: 0.38),
+                    startRadius: 10,
+                    endRadius: 260
+                )
+            )
+            .overlay(
+                RadialGradient(
+                    colors: [Color(red: 0.45, green: 0.24, blue: 0.76).opacity(0.24), .clear],
+                    center: .init(x: 0.72, y: 0.56),
+                    startRadius: 10,
+                    endRadius: 240
+                )
+            )
+
+            // Subtle macOS dark menu bar strip along the top edge (strictly in outer margins clear of central Notch Island)
+            HStack {
+                HStack(spacing: 10) {
+                    Image(systemName: "apple.logo")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.86))
+                    Text("BestDisplay")
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.86))
+                }
+                Spacer()
+                HStack(spacing: 11) {
+                    Image(systemName: "sparkles.tv")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.34, green: 0.76, blue: 1.0))
+                    Image(systemName: "wifi")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.82))
+                    Text("9:41")
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.84))
+                }
+            }
+            .padding(.horizontal, 16)
+            .frame(height: menuBarHeight)
+            .background(Color(red: 0.05, green: 0.08, blue: 0.15).opacity(0.76))
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(Color.white.opacity(0.09))
+                    .frame(height: 0.5)
+            }
+        }
+        .ignoresSafeArea()
     }
 }
