@@ -1,0 +1,537 @@
+import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+import BestDisplayCore
+
+// MARK: - Live PiP, Fullscreen Stream & Floating Video-Filter Window Orchestrator
+
+@MainActor
+public final class PiPAndStreamWindowOrchestrator {
+    public static let shared = PiPAndStreamWindowOrchestrator()
+
+    private struct ActiveSession {
+        let window: NSWindow
+        let renderView: MetalCIRenderView
+        let capture: LiveStreamCaptureController
+    }
+
+    private var pipSessions: [UUID: ActiveSession] = [:]
+    private var streamSessions: [UUID: ActiveSession] = [:]
+    private var filterMagnifierSession: ActiveSession?
+
+    private init() {}
+
+    public func syncWithStore(_ store: AppStateStore) {
+        var desiredPiPIDs = Set<UUID>()
+        var desiredStreamIDs = Set<UUID>()
+
+        for disp in store.displays {
+            guard let cfg = store.state.perDisplay[disp.key] else { continue }
+            let lut = store.loaded3DLUT(for: cfg.active3DLUTID)
+
+            // 1. Picture-in-Picture Windows
+            for pip in cfg.pipConfigs where pip.isRunning {
+                desiredPiPIDs.insert(pip.id)
+                let session: ActiveSession
+                if let existing = pipSessions[pip.id] {
+                    session = existing
+                } else {
+                    session = createPiPSession(pip: pip, title: "\(store.displayTitle(for: disp)) – \(pip.name)")
+                    pipSessions[pip.id] = session
+                    let excludedNums = pip.excludePiPWindow ? [session.window.windowNumber] : []
+                    let fps = pip.targetFPS
+                    let cursor = pip.showCursor
+                    let dispID = disp.displayID
+                    Task {
+                        try? await session.capture.startDisplayStream(
+                            sourceDisplayID: dispID,
+                            excludingWindowNumbers: excludedNums,
+                            showsCursor: cursor,
+                            targetFPS: fps
+                        )
+                    }
+                }
+                applyPiPProperties(pip, dispCfg: cfg, lut: lut, to: session)
+            }
+
+            // 2. Display Streams
+            for st in cfg.streams where st.isRunning {
+                desiredStreamIDs.insert(st.id)
+                let session: ActiveSession
+                if let existing = streamSessions[st.id] {
+                    session = existing
+                } else {
+                    let targetID = st.selfStreamWithVideoFilter ? disp.displayID : (st.targetDisplayID ?? disp.displayID)
+                    session = createFullscreenStreamSession(targetDisplayID: targetID, selfOverlay: st.selfStreamWithVideoFilter)
+                    streamSessions[st.id] = session
+                    let excludedNums = [session.window.windowNumber]
+                    let fps = st.targetFPS
+                    let cursor = st.showCursor
+                    let srcID = disp.displayID
+                    Task {
+                        try? await session.capture.startDisplayStream(
+                            sourceDisplayID: srcID,
+                            excludingWindowNumbers: excludedNums,
+                            showsCursor: cursor,
+                            targetFPS: fps
+                        )
+                    }
+                }
+                applyStreamProperties(st, dispCfg: cfg, lut: lut, to: session)
+            }
+        }
+
+        // Teardown stopped PiP sessions
+        for (id, sess) in pipSessions where !desiredPiPIDs.contains(id) {
+            sess.window.orderOut(nil)
+            let cap = sess.capture
+            Task { await cap.stop() }
+            pipSessions.removeValue(forKey: id)
+        }
+
+        // Teardown stopped Stream sessions
+        for (id, sess) in streamSessions where !desiredStreamIDs.contains(id) {
+            sess.window.orderOut(nil)
+            let cap = sess.capture
+            Task { await cap.stop() }
+            streamSessions.removeValue(forKey: id)
+        }
+
+        // 3. Floating Video-Filter Magnifier Window ("Videofilter-Fenster")
+        if store.isVideoFilterWindowVisible {
+            if filterMagnifierSession == nil, let disp = store.activeDisplay {
+                let rect = NSRect(x: 240, y: 240, width: 480, height: 320)
+                let win = NSWindow(
+                    contentRect: rect,
+                    styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+                    backing: .buffered,
+                    defer: false
+                )
+                win.title = "BestDisplay Videofilter-Fenster"
+                win.level = .floating
+                win.isMovableByWindowBackground = true
+                let rv = MetalCIRenderView(frame: NSRect(origin: .zero, size: rect.size))
+                rv.autoresizingMask = [.width, .height]
+                win.contentView = rv
+                win.makeKeyAndOrderFront(nil)
+
+                let cap = LiveStreamCaptureController()
+                cap.renderView = rv
+                cap.applyFilters = true
+                cap.filterValues = store.settingsBinding(for: disp.key).adjustments
+                let winNum = win.windowNumber
+                let dispID = disp.displayID
+                Task {
+                    try? await cap.startDisplayStream(sourceDisplayID: dispID, excludingWindowNumbers: [winNum], showsCursor: true, targetFPS: 60)
+                }
+                filterMagnifierSession = ActiveSession(window: win, renderView: rv, capture: cap)
+            } else if let sess = filterMagnifierSession, let disp = store.activeDisplay {
+                let cfg = store.settingsBinding(for: disp.key)
+                sess.capture.applyFilters = true
+                sess.capture.filterValues = cfg.adjustments
+                sess.capture.loaded3DLUT = store.loaded3DLUT(for: cfg.active3DLUTID)
+            }
+        } else if let sess = filterMagnifierSession {
+            sess.window.orderOut(nil)
+            let cap = sess.capture
+            Task { await cap.stop() }
+            filterMagnifierSession = nil
+        }
+    }
+
+    private func createPiPSession(pip: PiPWindowConfig, title: String) -> ActiveSession {
+        let style: NSWindow.StyleMask = pip.showTitlebarAndControls
+            ? [.titled, .closable, .resizable, .miniaturizable]
+            : [.borderless, .resizable]
+        let rect = NSRect(x: 160, y: 160, width: 520, height: 338)
+        let win = NSWindow(contentRect: rect, styleMask: style, backing: .buffered, defer: false)
+        win.title = title
+        win.isMovableByWindowBackground = true
+        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+
+        let rv = MetalCIRenderView(frame: NSRect(origin: .zero, size: rect.size))
+        rv.autoresizingMask = [.width, .height]
+        win.contentView = rv
+        win.orderFrontRegardless()
+
+        let cap = LiveStreamCaptureController()
+        cap.renderView = rv
+        return ActiveSession(window: win, renderView: rv, capture: cap)
+    }
+
+    private func applyPiPProperties(_ pip: PiPWindowConfig, dispCfg: PerDisplaySettings, lut: Loaded3DLUTCube?, to session: ActiveSession) {
+        let win = session.window
+        switch pip.windowPriority {
+        case .normal: win.level = .normal
+        case .floatingAboveWindows: win.level = .floating
+        case .aboveMenuBarAndDock: win.level = .statusBar + 1
+        }
+        win.isMovable = !pip.lockPosition
+        win.isMovableByWindowBackground = !pip.lockPosition
+        win.ignoresMouseEvents = pip.clickThrough
+        win.hasShadow = pip.windowShadow
+        win.alphaValue = CGFloat(pip.alpha)
+
+        if pip.snap25PercentSteps, let scr = win.screen {
+            win.resizeIncrements = NSSize(width: max(64, scr.frame.width * 0.25), height: max(64, scr.frame.height * 0.25))
+        } else {
+            win.resizeIncrements = NSSize(width: 1, height: 1)
+        }
+
+        session.renderView.integerScaling = pip.integerScaling
+        session.renderView.freeAspectRatio = pip.freeAspectRatio
+        session.renderView.flipHorizontal = pip.flipHorizontal
+        session.renderView.flipVertical = pip.flipVertical
+        session.renderView.rotationDegrees = pip.rotationDegrees
+        session.renderView.zoom = pip.magnification
+
+        session.capture.isPaused = pip.isPaused
+        session.capture.applyFilters = pip.applyVideoFilters
+        session.capture.filterValues = dispCfg.adjustments
+        session.capture.loaded3DLUT = lut
+        session.capture.cropEnabled = pip.cropEnabled
+        session.capture.cropRect = pip.cropRect
+    }
+
+    private func createFullscreenStreamSession(targetDisplayID: CGDirectDisplayID, selfOverlay: Bool) -> ActiveSession {
+        let scr = NSScreen.screens.first {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == targetDisplayID
+        } ?? NSScreen.main!
+        let win = NSWindow(contentRect: scr.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        win.isOpaque = !selfOverlay
+        win.backgroundColor = .clear
+        win.hasShadow = false
+        win.ignoresMouseEvents = selfOverlay
+        win.level = selfOverlay ? NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()) - 1) : .screenSaver
+        win.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
+
+        let rv = MetalCIRenderView(frame: NSRect(origin: .zero, size: scr.frame.size))
+        rv.autoresizingMask = [.width, .height]
+        win.contentView = rv
+        win.orderFrontRegardless()
+
+        let cap = LiveStreamCaptureController()
+        cap.renderView = rv
+        return ActiveSession(window: win, renderView: rv, capture: cap)
+    }
+
+    private func applyStreamProperties(_ st: DisplayStreamConfig, dispCfg: PerDisplaySettings, lut: Loaded3DLUTCube?, to session: ActiveSession) {
+        session.window.alphaValue = CGFloat(st.alpha)
+        session.window.sharingType = dispCfg.preventOverlaysInScreenshots ? .none : .readOnly
+
+        session.renderView.pixelPerfect1to1 = st.pixelPerfect1to1
+        session.renderView.integerScaling = st.integerScaling
+        session.renderView.freeAspectRatio = st.freeAspectRatio
+        session.renderView.flipHorizontal = st.flipHorizontal
+        session.renderView.flipVertical = st.flipVertical
+        session.renderView.rotationDegrees = st.rotationDegrees
+        session.renderView.horizontalAlignment = st.horizontalAlignment
+        session.renderView.verticalAlignment = st.verticalAlignment
+        session.renderView.zoom = st.zoom
+        session.renderView.underscan = st.underscan
+
+        session.capture.isPaused = st.isPaused
+        session.capture.applyFilters = st.applyVideoFilters
+        session.capture.filterValues = dispCfg.adjustments
+        session.capture.loaded3DLUT = lut
+        session.capture.cropEnabled = st.cropEnabled
+        session.capture.cropRect = st.cropRect
+    }
+}
+
+// MARK: - Smart-TV & AVR Floating Virtual Remote Window ("Fernbedienung")
+
+public struct VirtualRemoteView: View {
+    @ObservedObject var store: AppStateStore
+
+    public init(store: AppStateStore) {
+        self.store = store
+    }
+
+    public var body: some View {
+        let cfg = store.activeDisplay.map { store.settingsBinding(for: $0.key).deviceControl } ?? DeviceControlConfig()
+
+        VStack(spacing: 14) {
+            HStack {
+                Label("Smart-TV & AVR Fernbedienung", systemImage: "av.remote.fill")
+                    .font(.system(size: 13, weight: .bold))
+                Spacer()
+                Button {
+                    DeviceControllerDispatcher.shared.sendRemoteKey(.power, config: cfg)
+                } label: {
+                    Image(systemName: "power")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .background(Circle().fill(Color.red.opacity(0.85)))
+                }
+                .buttonStyle(.plain)
+            }
+
+            // D-Pad
+            VStack(spacing: 8) {
+                remoteBtn("chevron.up", .up, cfg: cfg)
+                HStack(spacing: 14) {
+                    remoteBtn("chevron.left", .left, cfg: cfg)
+                    remoteBtn("circle.inset.filled", .enter, cfg: cfg, size: 46)
+                    remoteBtn("chevron.right", .right, cfg: cfg)
+                }
+                remoteBtn("chevron.down", .down, cfg: cfg)
+            }
+            .padding(.vertical, 6)
+
+            HStack(spacing: 12) {
+                remoteBtn("arrow.uturn.backward", .back, cfg: cfg)
+                remoteBtn("house.fill", .home, cfg: cfg)
+                remoteBtn("line.3.horizontal", .menu, cfg: cfg)
+                remoteBtn("cable.connector", .inputSource, cfg: cfg)
+            }
+
+            Divider()
+
+            HStack(spacing: 14) {
+                remoteBtn("speaker.minus.fill", .volumeDown, cfg: cfg)
+                remoteBtn("speaker.slash.fill", .mute, cfg: cfg)
+                remoteBtn("speaker.plus.fill", .volumeUp, cfg: cfg)
+            }
+
+            Button("Samsung Servicemenü-Sequenz senden") {
+                DeviceControllerDispatcher.shared.sendRemoteKey(.serviceMenu, config: cfg)
+            }
+            .controlSize(.small)
+        }
+        .padding(18)
+        .frame(width: 260)
+    }
+
+    private func remoteBtn(_ icon: String, _ key: VirtualRemoteKey, cfg: DeviceControlConfig, size: CGFloat = 38) -> some View {
+        Button {
+            DeviceControllerDispatcher.shared.sendRemoteKey(key, config: cfg)
+        } label: {
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .semibold))
+                .frame(width: size, height: size)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.09)))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Bonus Display Calibration & Pixel / Dithering Test Suite ("Testbilder & Pixel-Check")
+
+public struct CalibrationTestSuiteView: View {
+    public enum Pattern: String, CaseIterable, Identifiable {
+        case gradientDither = "10-Bit Dithering-Verlauf"
+        case deadPixelBlack = "Pixelfehler: Schwarz"
+        case deadPixelWhite = "Pixelfehler: Weiß"
+        case deadPixelRed = "Pixelfehler: Rot"
+        case deadPixelGreen = "Pixelfehler: Grün"
+        case deadPixelBlue = "Pixelfehler: Blau"
+        case sharpnessHiDPI = "HiDPI-Schärfe & Subpixel-Gitter"
+        public var id: String { rawValue }
+    }
+
+    @UIState private var selected: Pattern = .gradientDither
+
+    public init() {}
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Label("BestDisplay Display-Test & Kalibrierungs-Suite", systemImage: "checkerboard.rectangle")
+                    .font(.system(size: 13.5, weight: .bold))
+                Spacer()
+                Picker("Testbild", selection: $selected) {
+                    ForEach(Pattern.allCases) { p in
+                        Text(p.rawValue).tag(p)
+                    }
+                }
+                .frame(width: 270)
+            }
+            .padding(12)
+            .background(.ultraThinMaterial)
+
+            ZStack {
+                switch selected {
+                case .gradientDither:
+                    VStack(spacing: 0) {
+                        LinearGradient(colors: [.black, .white], startPoint: .leading, endPoint: .trailing)
+                        LinearGradient(colors: [.black, .red], startPoint: .leading, endPoint: .trailing)
+                        LinearGradient(colors: [.black, .green], startPoint: .leading, endPoint: .trailing)
+                        LinearGradient(colors: [.black, .blue], startPoint: .leading, endPoint: .trailing)
+                    }
+                case .deadPixelBlack: Color.black
+                case .deadPixelWhite: Color.white
+                case .deadPixelRed:   Color.red
+                case .deadPixelGreen: Color.green
+                case .deadPixelBlue:  Color.blue
+                case .sharpnessHiDPI:
+                    VStack(spacing: 18) {
+                        Text("BestDisplay HiDPI & Retina Schärfe-Referenz (1pt / 0.5pt Linien)")
+                            .font(.system(size: 20, weight: .bold))
+                        Text("ABCDEFGHIJKLMNOPQRSTUVWXYZ · abcdefghijklmnopqrstuvwxyz · 0123456789")
+                            .font(.system(size: 12, design: .monospaced))
+                        Text("ABCDEFGHIJKLMNOPQRSTUVWXYZ · abcdefghijklmnopqrstuvwxyz · 0123456789")
+                            .font(.system(size: 9, design: .monospaced))
+                        Canvas { ctx, size in
+                            for x in stride(from: 0.0, to: size.width, by: 4.0) {
+                                var p = Path()
+                                p.move(to: CGPoint(x: x, y: 0))
+                                p.addLine(to: CGPoint(x: x, y: size.height))
+                                ctx.stroke(p, with: .color(.primary.opacity(0.6)), lineWidth: 0.5)
+                            }
+                            for y in stride(from: 0.0, to: size.height, by: 4.0) {
+                                var p = Path()
+                                p.move(to: CGPoint(x: 0, y: y))
+                                p.addLine(to: CGPoint(x: size.width, y: y))
+                                ctx.stroke(p, with: .color(.primary.opacity(0.6)), lineWidth: 0.5)
+                            }
+                        }
+                        .frame(height: 220)
+                        .padding(.horizontal, 32)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(nsColor: .windowBackgroundColor))
+                }
+            }
+        }
+        .frame(minWidth: 720, minHeight: 460)
+    }
+}
+
+// MARK: - Live Debug Console Window ("Konsole anzeigen") & 8-Section Display Inspector Sheet
+
+public struct LiveConsoleWindowView: View {
+    @ObservedObject var logStore: ConsoleLogStore = .shared
+    @UIState private var filterText: String = ""
+
+    public init() {}
+
+    public var body: some View {
+        let filtered = logStore.entries.filter {
+            filterText.isEmpty ||
+            $0.message.localizedCaseInsensitiveContains(filterText) ||
+            $0.subsystem.localizedCaseInsensitiveContains(filterText)
+        }
+
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Label("BestDisplay Live-Konsole", systemImage: "terminal.fill")
+                    .font(.system(size: 14.5, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
+                BespokeTextInput("Logs filtern...", text: $filterText, icon: "magnifyingglass", width: 250)
+                Spacer()
+                BespokeButton("Kopieren", icon: "doc.on.doc", style: .glass, compact: true) {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(logStore.exportText(), forType: .string)
+                }
+                BespokeButton("Leeren", icon: "trash", style: .danger, compact: true) {
+                    logStore.clear()
+                }
+            }
+            .padding(14)
+            .background(SettingsPalette.sidebarBg)
+
+            HairlineDivider()
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 5) {
+                    ForEach(filtered) { entry in
+                        Text(entry.formattedLine)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(entry.level == .error ? .red : (entry.level == .warn ? .orange : .white.opacity(0.85)))
+                            .textSelection(.enabled)
+                    }
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .background(SettingsPalette.windowBg)
+        }
+        .preferredColorScheme(.dark)
+        .frame(minWidth: 760, minHeight: 440)
+    }
+}
+
+public struct DisplayInspectorSheetView: View {
+    let disp: RuntimeDisplay
+    let displayTitle: String
+    @Environment(\.dismiss) private var dismiss
+    @UIState private var search: String = ""
+
+    public init(disp: RuntimeDisplay, displayTitle: String) {
+        self.disp = disp
+        self.displayTitle = displayTitle
+    }
+
+    public var body: some View {
+        let sections = DisplayInspectorBuilder.buildReport(
+            displayID: disp.displayID,
+            name: displayTitle,
+            tagID: disp.tagID,
+            activeMode: disp.activeMode,
+            allModes: disp.modes
+        )
+
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Label(BDLoc.tr("Hardware-Inspektor — \(displayTitle)"), systemImage: "cpu.fill")
+                    .font(.system(size: 16, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
+                Spacer()
+                BespokeTextInput("Attribut suchen...", text: $search, icon: "magnifyingglass", width: 215)
+                BespokeButton("Exportieren (.md)...", icon: "square.and.arrow.up", style: .glass, compact: true) {
+                    let panel = NSSavePanel()
+                    panel.nameFieldStringValue = "BestDisplay-\(displayTitle)-Diagnose.md"
+                    panel.allowedContentTypes = [.plainText]
+                    if panel.runModal() == .OK, let url = panel.url {
+                        let md = DisplayInspectorBuilder.exportReportMarkdown(sections: sections, displayName: displayTitle)
+                        try? md.write(to: url, atomically: true, encoding: .utf8)
+                    }
+                }
+                BespokeButton("Fertig", icon: "checkmark", style: .primary, compact: true) { dismiss() }
+            }
+            .padding(16)
+            .background(SettingsPalette.sidebarBg)
+
+            HairlineDivider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    ForEach(sections) { sec in
+                        let rows = sec.rows.filter {
+                            search.isEmpty ||
+                            $0.key.localizedCaseInsensitiveContains(search) ||
+                            $0.value.localizedCaseInsensitiveContains(search)
+                        }
+                        if !rows.isEmpty {
+                            SettingsBentoCard(title: sec.title, icon: "list.bullet.rectangle.portrait.fill", accent: BDTheme.accent, padding: 14) {
+                                VStack(spacing: 6) {
+                                    ForEach(rows) { r in
+                                        HStack(alignment: .top) {
+                                            Text(verbatim: BDLoc.tr(r.key))
+                                                .font(.system(size: 12, weight: .medium))
+                                                .foregroundStyle(.white.opacity(0.60))
+                                            Spacer(minLength: 16)
+                                            Text(verbatim: BDLoc.tr(r.value))
+                                                .font(.system(size: 12, design: .monospaced))
+                                                .foregroundStyle(.white.opacity(0.92))
+                                                .multilineTextAlignment(.trailing)
+                                                .textSelection(.enabled)
+                                        }
+                                        HairlineDivider()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(20)
+            }
+            .background(SettingsPalette.windowBg)
+        }
+        .environment(\.locale, BDLoc.currentLocale)
+        .preferredColorScheme(.dark)
+        .frame(width: 800, height: 640)
+    }
+}

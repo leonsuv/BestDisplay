@@ -1,0 +1,14 @@
+# SwiftPM & Build Artifacts
+.build/
+.swiftpm/
+Package.resolved
+dist/
+*.xcuserdata
+
+# macOS Metadata
+.DS_Store
+._*
+
+# Local Private Reference Boards & Scratch Notes
+*bersicht-*.png
+FEATURES.md
